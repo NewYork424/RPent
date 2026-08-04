@@ -88,8 +88,8 @@ def _build_argparser() -> argparse.ArgumentParser:
 
     # models
     ap.add_argument("--planner", default="api",
-                    choices=["api", "claude_code", "codex", "fsm_scheduler"],
-                    help="Planning backend: api | claude_code | codex | fsm_scheduler.")
+                    choices=["api", "claude_code", "codex"],
+                    help="LLM backend: api | claude_code | codex.")
     ap.add_argument("--model", default=None,
                     help="Model id. For the 'api' planner, prefix the provider "
                          "(e.g. anthropic:claude-opus-4-8, openai:gpt-5.5, "
@@ -111,15 +111,6 @@ def _build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--claude-code-max-budget-usd", type=float, default=None,
                     help="Budget passed to claude -p --max-budget-usd. "
                          "Defaults to MAX_BUDGET_USD env or 10.")
-    ap.add_argument("--scheduler-config", default=None,
-                    help="Path to a scheduler artifact, e.g. FSM JSON/YAML.")
-    ap.add_argument("--scheduler-max-steps", type=int, default=50,
-                    help="Maximum scheduler decisions before aborting.")
-    ap.add_argument("--scheduler-trace-path", default=None,
-                    help="Optional JSONL path for scheduler trace output.")
-    ap.add_argument("--scheduler-escalation-policy", default="abort",
-                    choices=["abort", "fallback"],
-                    help="Phase-1 escalation policy. fallback is reserved.")
 
     # other config
     ap.add_argument("--output-dir", default=None)
@@ -217,10 +208,6 @@ def main() -> int:
         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
         dashboard=dashboard_state,
         no_images=args.no_images,
-        scheduler_config=args.scheduler_config,
-        scheduler_max_steps=args.scheduler_max_steps,
-        scheduler_trace_path=args.scheduler_trace_path,
-        scheduler_escalation_policy=args.scheduler_escalation_policy,
     )
     prompt_bundle = env_spec.prompts
 

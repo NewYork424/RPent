@@ -108,10 +108,6 @@ def build_planner(
     claude_code_max_budget_usd: float | None = None,
     dashboard: Any = None,
     no_images: bool = False,
-    scheduler_config: str | Path | None = None,
-    scheduler_max_steps: int = 50,
-    scheduler_trace_path: str | Path | None = None,
-    scheduler_escalation_policy: str = "abort",
 ):
     """Build a planner for the given backend, resolving credentials from env vars."""
     # Imports are deferred to avoid a circular import: api_loop / claude_code /
@@ -176,20 +172,6 @@ def build_planner(
             extra_dirs=[str(get_memory_dir(env_name))],
             output_path=Path(output_dir) / f"claude_{recipe_tag}.txt",
             dashboard=dashboard,
-        )
-    if planner_type == "fsm_scheduler":
-        if not scheduler_config:
-            raise ValueError("--scheduler-config is required for fsm_scheduler")
-        from rpent.planner.scheduler_loop import SchedulerPlanner
-        from rpent.scheduler.fsm import FSMScheduler
-
-        scheduler = FSMScheduler.from_path(str(scheduler_config))
-        return SchedulerPlanner(
-            scheduler=scheduler,
-            output_dir=output_dir,
-            trace_path=scheduler_trace_path,
-            max_scheduler_steps=scheduler_max_steps,
-            escalation_policy=scheduler_escalation_policy,
         )
     if planner_type == "codex":
         from rpent.planner.codex import CodexPlanner
