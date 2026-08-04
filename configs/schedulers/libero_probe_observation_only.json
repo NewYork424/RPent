@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "name": "libero_probe_observation_only",
+  "start_state": "inspect",
+  "global": {
+    "max_scheduler_steps": 3,
+    "terminal_success_state": "done",
+    "terminal_failure_state": "failed"
+  },
+  "states": {
+    "inspect": {
+      "skill": {
+        "name": "view_driver_state",
+        "args": {}
+      },
+      "transitions": {
+        "unknown": "done",
+        "failure": "failed",
+        "timeout": "failed",
+        "episode_done": "done",
+        "error": "failed"
+      }
+    },
+    "done": {
+      "action": "FINISH"
+    },
+    "failed": {
+      "action": "ABORT"
+    }
+  }
+}

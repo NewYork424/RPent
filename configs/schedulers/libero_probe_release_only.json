@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "name": "libero_probe_release_only",
+  "start_state": "inspect",
+  "global": {
+    "max_scheduler_steps": 5,
+    "terminal_success_state": "done",
+    "terminal_failure_state": "failed"
+  },
+  "states": {
+    "inspect": {
+      "skill": {
+        "name": "view_driver_state",
+        "args": {}
+      },
+      "transitions": {
+        "unknown": "release",
+        "failure": "failed",
+        "timeout": "failed",
+        "episode_done": "done",
+        "error": "failed"
+      }
+    },
+    "release": {
+      "skill": {
+        "name": "release",
+        "args": {
+          "max_steps": 5
+        }
+      },
+      "transitions": {
+        "success": "done",
+        "failure": "done",
+        "timeout": "done",
+        "unknown": "done",
+        "episode_done": "done",
+        "error": "done"
+      }
+    },
+    "done": {
+      "action": "FINISH"
+    },
+    "failed": {
+      "action": "ABORT"
+    }
+  }
+}

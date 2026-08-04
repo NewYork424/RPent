@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "name": "libero_object_swap_t2_pick_place",
+  "task": "Pick up the salad dressing and place it in the basket.",
+  "start_state": "inspect",
+  "global": {
+    "max_scheduler_steps": 10,
+    "max_retries_per_state": 1,
+    "terminal_success_state": "done",
+    "terminal_failure_state": "failed",
+    "notes": "Coordinate-free first runtime FSM. It only uses registered Toolkit skills and public primitive result fields."
+  },
+  "states": {
+    "inspect": {
+      "skill": {
+        "name": "view_driver_state",
+        "args": {}
+      },
+      "transitions": {
+        "unknown": "pick",
+        "failure": "failed",
+        "timeout": "failed",
+        "episode_done": "done",
+        "error": "failed"
+      }
+    },
+    "pick": {
+      "skill": {
+        "name": "pi0_pick",
+        "args": {
+          "prompt": "pick up the salad dressing",
+          "max_chunks": 10,
+          "lift_thresh": 0.05,
+          "gripper_closed_thresh": 0.06
+        }
+      },
+      "transitions": {
+        "success": "place",
+        "episode_done": "done",
+        "failure": "retry_pick",
+        "timeout": "retry_pick",
+        "unknown": "retry_pick",
+        "error": "failed"
+      }
+    },
+    "retry_pick": {
+      "action": "RETRY",
+      "target_state": "pick",
+      "max_retries": 1,
+      "exhausted": "failed"
+    },
+    "place": {
+      "skill": {
+        "name": "pi0_doubled",
+        "args": {
+          "prompt": "place the salad dressing in the basket",
+          "max_chunks": 12
+        }
+      },
+      "transitions": {
+        "episode_done": "done",
+        "success": "done",
+        "failure": "release",
+        "timeout": "retry_place",
+        "error": "failed",
+        "unknown": "retry_place"
+      }
+    },
+    "retry_place": {
+      "action": "RETRY",
+      "target_state": "place",
+      "max_retries": 1,
+      "exhausted": "failed"
+    },
+    "done": {
+      "action": "FINISH"
+    },
+    "failed": {
+      "action": "ABORT"
+    },
+    "release": {
+      "skill": {
+        "name": "release",
+        "args": {
+          "max_steps": 30
+        }
+      },
+      "transitions": {
+        "episode_done": "done",
+        "success": "done",
+        "failure": "failed",
+        "timeout": "failed",
+        "error": "failed",
+        "unknown": "failed"
+      }
+    }
+  }
+}

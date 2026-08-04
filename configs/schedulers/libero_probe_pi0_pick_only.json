@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "name": "libero_probe_pi0_pick_only",
+  "start_state": "inspect",
+  "global": {
+    "max_scheduler_steps": 5,
+    "terminal_success_state": "done",
+    "terminal_failure_state": "failed"
+  },
+  "states": {
+    "inspect": {
+      "skill": {
+        "name": "view_driver_state",
+        "args": {}
+      },
+      "transitions": {
+        "unknown": "pick",
+        "failure": "failed",
+        "timeout": "failed",
+        "episode_done": "done",
+        "error": "failed"
+      }
+    },
+    "pick": {
+      "skill": {
+        "name": "pi0_pick",
+        "args": {
+          "prompt": "pick up the salad dressing",
+          "max_chunks": 10,
+          "lift_thresh": 0.05,
+          "gripper_closed_thresh": 0.06
+        }
+      },
+      "transitions": {
+        "success": "done",
+        "failure": "done",
+        "timeout": "done",
+        "unknown": "done",
+        "episode_done": "done",
+        "error": "done"
+      }
+    },
+    "done": {
+      "action": "FINISH"
+    },
+    "failed": {
+      "action": "ABORT"
+    }
+  }
+}
