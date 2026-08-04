@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "name": "fake_pick_place",
+  "start_state": "pick",
+  "global": {
+    "max_scheduler_steps": 8,
+    "max_retries_per_state": 1,
+    "terminal_success_state": "done",
+    "terminal_failure_state": "failed"
+  },
+  "states": {
+    "pick": {
+      "skill": {
+        "name": "pi0_pick",
+        "args": {
+          "prompt": "pick up the target object",
+          "max_chunks": 8
+        }
+      },
+      "transitions": {
+        "success": "place",
+        "failure": "retry_pick",
+        "timeout": "retry_pick"
+      }
+    },
+    "retry_pick": {
+      "action": "RETRY",
+      "target_state": "pick",
+      "max_retries": 1,
+      "exhausted": "escalate"
+    },
+    "place": {
+      "skill": {
+        "name": "release",
+        "args": {}
+      },
+      "transitions": {
+        "episode_done": "done",
+        "success": "done",
+        "failure": "escalate",
+        "timeout": "escalate"
+      }
+    },
+    "escalate": {
+      "action": "ESCALATE"
+    },
+    "done": {
+      "action": "FINISH"
+    },
+    "failed": {
+      "action": "ABORT"
+    }
+  }
+}
