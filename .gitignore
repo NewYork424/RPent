@@ -4,6 +4,7 @@ __pycache__/
 
 # Local run outputs.
 logs/
+grounding_benchmark_outputs/
 
 # RLinf is consumed as an external checkout, not vendored here.
 /rlinf/
