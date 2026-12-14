@@ -1,4 +1,19 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Interactive terminal input helpers for the Physical Agent CLI."""
+
 from __future__ import annotations
 
 import atexit
@@ -30,11 +45,13 @@ While the agent runs, type to steer it at the next turn.
 """
 
 
-def handle_local_command(line: str) -> bool:
+def handle_local_command(line: str, *, extra_help: str = "") -> bool:
     """Handle TUI-local commands; return True when the line was consumed."""
     if line.strip().lower() not in HELP_TOKENS:
         return False
     print(_HELP_TEXT, end="")
+    if extra_help:
+        print(extra_help, end="")
     return True
 
 
@@ -135,12 +152,13 @@ def start_interactive_reader(
     input_queue: "queue.Queue[str | None]",
     *,
     first_prompt_default: str | None = None,
+    line_handler: Callable[[str], bool] | None = None,
+    on_close: Callable[[], None] | None = None,
+    extra_help: str = "",
 ) -> threading.Thread:
     """Start a prompt-toolkit input UI and forward submitted lines."""
     if not sys.stdin.isatty():
-        raise RuntimeError(
-            "--interactive requires a TTY; stdin is not interactive."
-        )
+        raise RuntimeError("--tui requires a TTY; stdin is not interactive.")
 
     # Capture the cooked terminal state now, before the daemon reader switches
     # it to raw mode, so it is restored even if that thread is killed mid-read.
@@ -167,13 +185,17 @@ def start_interactive_reader(
                             )
                         except (EOFError, KeyboardInterrupt):
                             break
-                        if handle_local_command(line):
+                        if handle_local_command(line, extra_help=extra_help):
+                            continue
+                        if line_handler is not None and line_handler(line):
                             continue
                         input_queue.put(line)
                         pending_default = None
                         if line.strip().lower() in QUIT_TOKENS:
                             break
         finally:
+            if on_close is not None:
+                on_close()
             input_queue.put(None)
 
     thread = threading.Thread(target=_read, name="interactive-input", daemon=True)

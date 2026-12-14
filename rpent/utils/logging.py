@@ -1,4 +1,19 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Package logger for run output and ``run.log`` files."""
+
 from __future__ import annotations
 
 import logging
@@ -16,27 +31,30 @@ _output_dir: Path | None = None
 
 
 class _ColourFormatter(logging.Formatter):
-    """Minimal colour formatter for stdout (no external deps)."""
+    """Colour only the level marker; never mutates the shared record."""
 
     _COLOURS = {
-        logging.DEBUG: "\033[90m",     # grey
+        logging.DEBUG: "\033[90m",  # grey
         logging.INFO: "",
-        logging.WARNING: "\033[93m",   # yellow
-        logging.ERROR: "\033[91m",     # red
+        logging.WARNING: "\033[93m",  # yellow
+        logging.ERROR: "\033[91m",  # red
         logging.CRITICAL: "\033[95m",  # magenta
+    }
+    _LEVEL_LETTERS = {
+        logging.DEBUG: "D",
+        logging.INFO: "I",
+        logging.WARNING: "W",
+        logging.ERROR: "E",
+        logging.CRITICAL: "C",
     }
     _RESET = "\033[0m"
 
     def format(self, record: logging.LogRecord) -> str:
+        body = super().format(record)
         colour = self._COLOURS.get(record.levelno, "")
-        if not colour:
-            return super().format(record)
-        original = record.levelname
-        record.levelname = f"{colour}{original}{self._RESET}"
-        try:
-            return super().format(record)
-        finally:
-            record.levelname = original
+        letter = self._LEVEL_LETTERS.get(record.levelno, "?")
+        marker = f"{colour}{letter}{self._RESET}" if colour else letter
+        return f"{marker} {body}"
 
 
 class _CompactLevelFormatter(logging.Formatter):
@@ -68,7 +86,7 @@ class _StripPkgPrefixFilter(logging.Filter):
         if record.name == _PKG_LOGGER_NAME:
             record.name = "root"
         elif record.name.startswith(self._PREFIX):
-            record.name = record.name[len(self._PREFIX):]
+            record.name = record.name[len(self._PREFIX) :]
         return True
 
 
@@ -84,6 +102,12 @@ def init_output_dir(log_dir: str | Path | None = None, verbose: bool = False) ->
     if log_dir is None:
         log_dir = get_repo_root() / "logs"
     _output_dir = Path(log_dir)
+    if not _log_initialized and _output_dir.exists() and any(_output_dir.iterdir()):
+        print(
+            f"Warning: RPent output directory is not empty: {_output_dir}; existing files may be overwritten!",
+            file=sys.stderr,
+            flush=True,
+        )
     _output_dir.mkdir(parents=True, exist_ok=True)
 
     if _log_initialized:
@@ -101,16 +125,12 @@ def init_output_dir(log_dir: str | Path | None = None, verbose: bool = False) ->
     # -- stdout handler ---------------------------------------------------
     stdout_handler = logging.StreamHandler(sys.stdout)
     stdout_handler.setLevel(level)
-    stdout_handler.setFormatter(
-        _ColourFormatter("[%(name)s] %(message)s")
-    )
+    stdout_handler.setFormatter(_ColourFormatter("[%(name)s] %(message)s"))
     stdout_handler.addFilter(strip_filter)
     pkg_logger.addHandler(stdout_handler)
 
     # -- file handler (timestamped) --------------------------------------
-    file_handler = logging.FileHandler(
-        str(_output_dir / "run.log"), encoding="utf-8"
-    )
+    file_handler = logging.FileHandler(str(_output_dir / "run.log"), encoding="utf-8")
     file_handler.setLevel(level)
     file_handler.setFormatter(
         _CompactLevelFormatter(
@@ -125,8 +145,11 @@ def init_output_dir(log_dir: str | Path | None = None, verbose: bool = False) ->
     return _output_dir
 
 
-def get_output_dir() -> Path | None:
+def get_output_dir() -> Path:
     """Return the output directory set by the last ``init_output_dir`` call."""
+    assert _output_dir is not None, (
+        "init_output_dir must be called before get_output_dir"
+    )
     return _output_dir
 
 

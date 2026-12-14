@@ -1,52 +1,90 @@
-Memory Management
-=================
+Memory Design
+=============
 
-RPent memory splits into two layers, mapped to two read-only reference corpora under
-``resources/<env>/``. The goal is to record when and under what conditions the VLA
-is worth calling, and how to adapt a validated trajectory to a new seed or perturbed
-scene — instead of rediscovering everything from scratch each run.
+RPent uses ``MemoryManager`` to manage each robot’s experience files, access permissions, and exploration drafts. See :doc:`../guides/memory` for commands; this page describes storage and publication.
 
-Two layers
-----------
+Layout and Access Scope
+-----------------------
 
-* **Per-task references.** After a successful
-  fixed-seed exploration run, the planner writes an audit JSON (``strategy_notes``,
-  qualitative target zones, and related fields) and the runner exports a
-  ``recipe_*.jsonl`` at the end (primitive command sequences only — ``move_to``,
-  ``pi0_pick``, and the like — not file reads or perception tool calls). After
-  review, curated entries land in directories such as ``results_*_pert/`` for
-  deployment on the same task at other seeds. The planner follows the step order and
-  strategy from these references but must re-perceive and recompute coordinates from
-  the current scene — never replay historical xyz values.
-* **Cross-task know-how.** Markdown notes under
-  ``resources/<env>/memory/`` (indexed by ``MEMORY.md``) capture operating tips,
-  parameter ranges, and common failure modes across tasks. The planner reads them
-  together with per-task references to understand why a sequence works and how to
-  recover after a failure.
+Memory published to Hugging Face and memory prepared locally for evaluation
+use the same directory structure:
 
-On LIBERO, the prompt tells the planner to scan ``MEMORY.md`` and read the relevant
-notes first, then check ``results_*_pert/`` for a seed-0 reference on the same task
-(if present). The recipe supplies command order; adapting to a new scene relies on
-the techniques, parameter ranges, and failure modes in the memory notes.
+.. code-block:: text
 
-Hosting
--------
+   <memory-root>/
+   ├── MEMORY.md
+   ├── global/
+   ├── task-family/
+   ├── task-specific/
+   │   ├── <cell>.json
+   │   ├── <cell>_recipe.jsonl
+   │   └── <task_key>.md
+   └── _internal/inbox/<cell>/
 
-``resources/`` is not vendored in git. It is hosted on the Hugging Face dataset
-``RLinf/RPent-memory`` (laid out per environment, e.g. ``libero/memory/`` and
-``libero/results_*_pert/``). ``rpent.utils.resources.ensure_resources`` syncs the
-env's subtree from the dataset on each run (incremental: only changed files are
-downloaded), so the local copy stays up to date. The dataset is public, so a
-fresh clone downloads it without a token. Set ``HF_HUB_OFFLINE=1`` to skip the
-sync and use the local copy only. Memory is optional: if an env has none on the
-dataset, or the sync fails, the run continues with whatever is on disk.
+The default local root is ``memory/<robot>/``. On Hugging Face, LIBERO has
+model-specific roots, described in :doc:`../guides/memory`; other robots use ``<robot>/``. A custom
+``--memory-dir`` may point at any directory laid out like the tree above.
 
-Updating the memory
--------------------
+Each robot provides the memory layers it uses:
 
-After a successful exploration run, the audit and recipe land in that run's
-``output_dir`` first. Entering ``results_*_pert/`` or ``memory/`` requires
-review. Publishing is gated to maintainers with write access to the ``RLinf``
-organisation; the repository ships no self-serve upload path. To contribute a
-better reference trajectory or memory note, open an issue with the proposed
-content and a maintainer will review and publish it.
+.. list-table:: Memory layers
+   :header-rows: 1
+   :widths: 25 45 30
+
+   * - Layer
+     - Stored content
+     - Reuse scope
+   * - Global Memory (``global/``)
+     - Cross-task general rules and failure patterns
+     - All tasks
+   * - Task-family Memory (``task-family/``)
+     - Strategies and precautions validated within a specific task family
+     - Similar tasks and their variants
+   * - Task-specific Memory (``task-specific/``)
+     - Execution records and procedures from a single task run
+     - Reference for the current task only
+
+Apply a note only when its prerequisites and evidence limits match the current
+task. ``MEMORY.md`` is an optional index for global and task-family notes;
+it is not another memory layer. RoboCasa's published HF corpus uses
+``global/GLOBAL_MEMORY.md``; a local corpus may provide multiple ``global/*.md`` files.
+
+During evaluation the planner may read only the current robot's memory.
+Robot-specific requirements still apply: RoboCasa always provides task-specific
+and global memory and requires its global file. Task JSON/recipe files must be
+present together or both absent. The planner consults relevant guidance on demand;
+robot actions do not require complete reads.
+
+Each toolkit constructs a ``MemoryManager`` from the run configuration: evaluation uses read-only access, while exploration allows writes to the current cell’s inbox. Environment tool permissions and task rules further constrain reads. LIBERO local evaluation checks that a corpus exists.
+
+Updating an Older Corpus
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The current paths are ``task-specific/`` and ``task-family/``. Download the
+matching updated HF corpus into a fresh directory when updating RPent. Family
+notes use ``scope: task-family`` and filenames such as
+``task-family_libero10_task_t2.md``; their benchmark ``suite`` field is unchanged.
+Update local indexes and links when migrating your own notes. An unmigrated
+directory is reported as an error rather than treated as missing task memory;
+obsolete cached paths are not exposed by the memory tools.
+
+RoboCasa evaluation uses task-specific and global memory together. Its
+``target50.json`` uses protocol ``robocasa-harness-vla-v2`` and result schema
+``1.1``. See :ref:`Evaluation Protocol <robocasa-evaluation-protocol>` for
+validation commands.
+
+Exploration and Merging
+-----------------------
+
+Exploration preserves state and tool records for its attempts and produces experience drafts with provenance. The runner determines success from the environment and calls ``MemoryManager.merge_memory`` to merge drafts and update the index; successful task audits and action sequences have separate publication conditions.
+
+Simulation environments merge automatically by default; ``--no-auto-merge-memory`` retains drafts for review. Dual-arm Franka disables automatic merging by default and relies on operator judgments. In a manual ``rpent-memory merge``, ``--solved`` is a caller-supplied success flag; use it only after verifying the environment or operator result.
+
+``rpent-memory validate`` checks file structure, not real task success. See ``rpent/memory/manager.py`` for permissions and merging, and each robot’s ``robot_spec.py`` plus ``rpent/cli/main.py`` for run modes and result handling.
+
+Synchronization and Contributions
+---------------------------------
+
+The HF profile synchronizes memory from the public ``RLinf/RPent-memory`` dataset. LIBERO selects and verifies a model-specific corpus; offline use requires a complete cache for that version and revision. See :doc:`../guides/memory` for downloads, cache requirements, and historical code/data compatibility.
+
+Maintainers review and publish public memory. To contribute, open an RPent issue with the memory files, code and model versions, task arguments, and success evidence. The repository has no automatic memory-upload entry point.

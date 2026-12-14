@@ -1,3 +1,17 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Dashboard HTTP server for the live monitor.
 
 The FastAPI app runs on an OS-picked free port inside a daemon thread, so it can
@@ -6,73 +20,75 @@ the process is stopped.
 
 Routes mirror the fixed frontend contract in ``rpent/dashboard/index.html``.
 """
+
 from __future__ import annotations
 
 import asyncio
 import json
-import socket
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
+import uvicorn
 from fastapi import Body, FastAPI
 from fastapi.responses import (
     FileResponse,
+    HTMLResponse,
     JSONResponse,
     Response,
     StreamingResponse,
 )
-import uvicorn
+from fastapi.staticfiles import StaticFiles
 
-from rpent.dashboard.state import State
+from rpent.dashboard.interaction import (
+    DashboardMessageConflictError,
+    InteractionUnavailableError,
+    UnknownDashboardMessageError,
+)
+from rpent.dashboard.state import (
+    DashboardState,
+    PrimitiveArgumentError,
+    PrimitiveConfigError,
+)
+from rpent.utils.daemon import pick_free_port
+from rpent.utils.logging import get_logger
+
+logger = get_logger("dashboard_server")
 
 
 class DashboardServer:
-    """Threaded FastAPI server exposing the dashboard API for registered runs."""
+    """Threaded FastAPI server exposing one Dashboard Session."""
 
     def __init__(
         self,
         *,
         host: str = "127.0.0.1",
         port: int = 0,
-        runs_dir: str = "",
         language: str = "en",
+        state: DashboardState,
+        planner: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
-        self.runs_dir = runs_dir
-        self._index_file = Path(__file__).parent / ("index.zh-cn.html" if language == "zh-cn" else "index.html")
-        self._runs: dict[str, State] = {}
+        self._state = state
+        self._planner_config = {"planner": planner, "model": model}
+        # Server-side context the page cannot supply. The check keeps its own
+        # short timeouts; the run's is never reused.
+        self._llm_check_base_url = base_url
+        self._llm_check_lock = threading.Lock()
+        dashboard_dir = Path(__file__).parent
+        self._language = "zh-cn" if language == "zh-cn" else "en"
+        self._index_html = (dashboard_dir / "index.html").read_text(encoding="utf-8")
+        self._static_dir = dashboard_dir / "static"
         self._app = self._build_app()
         self._server: uvicorn.Server | None = None
 
-        # -- launcher state: when armed, the frontend shows a start screen and
-        # the run loop blocks in wait_for_launch() until the user clicks Run.
-        self._launch_enabled = False
-        self._launch_defaults: dict[str, Any] = {}
-        self._launch_config: dict[str, Any] | None = None
-        self._launch_event = threading.Event()
-
-    def register(self, run: State) -> None:
-        self._runs[run.run_id] = run
-        if not self.runs_dir:
-            self.runs_dir = str(run.output_dir.parent)
-
-    def wait_for_launch(self, defaults: dict[str, Any]) -> dict[str, Any]:
-        """Arm the launcher and block until the user submits the start form.
-
-        ``defaults`` pre-fills the launcher form (typically ``vars(args)``).
-        Returns the config the user confirmed via ``POST /api/launch/run``.
-        """
-        self._launch_defaults = dict(defaults)
-        self._launch_enabled = True
-        self._launch_event.wait()
-        return self._launch_config or {}
-
     def start(self) -> str:
         """Launch uvicorn in a daemon thread; return the base URL once serving."""
-        port = self.port or _free_port(self.host)
+        port = self.port or pick_free_port(self.host)
         config = uvicorn.Config(
             self._app, host=self.host, port=port, log_level="warning"
         )
@@ -91,80 +107,211 @@ class DashboardServer:
 
     def _build_app(self) -> FastAPI:
         app = FastAPI(title="RPent dashboard")
+        app.mount(
+            "/static",
+            StaticFiles(directory=self._static_dir),
+            name="dashboard-static",
+        )
 
         @app.get("/")
-        def index() -> Response:
-            return FileResponse(self._index_file, media_type="text/html")
+        def index() -> HTMLResponse:
+            html = self._index_html.replace(
+                "__DASHBOARD_LANGUAGE__",
+                self._language,
+            )
+            return HTMLResponse(html)
 
         @app.get("/healthz")
         def healthz() -> JSONResponse:
             return JSONResponse({"ok": True})
 
-        @app.get("/api/launch/state")
-        def api_launch_state() -> JSONResponse:
-            return JSONResponse(
-                {
-                    "enabled": self._launch_enabled,
-                    "pending": self._launch_enabled and not self._launch_event.is_set(),
-                    "defaults": self._launch_defaults,
-                }
-            )
+        @app.get("/api/commands")
+        def api_commands() -> JSONResponse:
+            return JSONResponse(self._state.dashboard_spec)
 
-        @app.post("/api/launch/run")
-        def api_launch_run(payload: dict[str, Any] = Body(default={})) -> JSONResponse:
-            if not self._launch_enabled:
-                return JSONResponse({"error": "launcher not armed"}, status_code=409)
-            if self._launch_event.is_set():
-                return JSONResponse({"error": "already launched"}, status_code=409)
-            self._launch_config = dict(payload or {})
-            self._launch_event.set()
+        @app.get("/api/session/config")
+        def api_session_config() -> JSONResponse:
+            return JSONResponse(self._planner_config)
+
+        @app.post("/api/session/config")
+        def api_update_session_config(
+            payload: dict[str, Any] = Body(default={}),
+        ) -> JSONResponse:
+            if self._planner_config.get("planner") == "flash":
+                return JSONResponse(
+                    {"error": "Flash replay has no language model"}, status_code=422
+                )
+            if set(payload) != {"model"}:
+                return JSONResponse(
+                    {"error": "Only model can be changed for the next task"},
+                    status_code=422,
+                )
+            try:
+                self._state.set_next_model(payload["model"])
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=422)
+            self._planner_config = {
+                **self._planner_config,
+                "model": payload["model"].strip(),
+            }
+            return JSONResponse(self._planner_config)
+
+        @app.post("/api/llm/check")
+        def api_llm_check(payload: dict[str, Any] = Body(default={})) -> JSONResponse:
+            # Single-flight: the button is a diagnostic, not a load generator.
+            if not self._llm_check_lock.acquire(blocking=False):
+                return JSONResponse(
+                    {"error": "a check is already running"}, status_code=409
+                )
+            try:
+                # Imported here so the module's import cost stays unchanged.
+                from rpent.planner.check import LlmCheckRequest, check_llm
+
+                configured = self._planner_config
+                result = check_llm(
+                    LlmCheckRequest(
+                        planner=str(
+                            payload.get("planner") or configured.get("planner") or "api"
+                        ),
+                        model=(payload.get("model") or configured.get("model") or None),
+                        base_url=self._llm_check_base_url or None,
+                    )
+                )
+            finally:
+                self._llm_check_lock.release()
+            # A failed check is still a successful request; the body carries ok.
+            return JSONResponse(result.as_dict())
+
+        @app.post("/api/session/messages")
+        def api_submit_message(
+            payload: dict[str, Any] = Body(default={}),
+        ) -> JSONResponse:
+            try:
+                self._state.submit_input(
+                    payload.get("text"),
+                    operator_context=payload.get("operator_context"),
+                )
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=422)
+            except InteractionUnavailableError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
+            return JSONResponse({"ok": True}, status_code=202)
+
+        @app.delete(
+            "/api/session/messages/{message_id}",
+        )
+        def api_withdraw_message(
+            message_id: str,
+        ) -> JSONResponse:
+            try:
+                self._state.withdraw_message(message_id)
+            except UnknownDashboardMessageError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=404)
+            except (DashboardMessageConflictError, InteractionUnavailableError) as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
             return JSONResponse({"ok": True})
 
-        @app.get("/api/runs")
-        def api_runs() -> JSONResponse:
+        @app.post("/api/session/interrupt")
+        def api_interrupt() -> JSONResponse:
+            try:
+                result = self._state.request_interrupt()
+            except InteractionUnavailableError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
+            if result == "noop":
+                return JSONResponse(
+                    {
+                        "status": "noop",
+                        "interrupt_requested": False,
+                    }
+                )
             return JSONResponse(
                 {
-                    "runs_dir": self.runs_dir,
-                    "runs": [r.run_info() for r in self._runs.values()],
-                }
+                    "status": "requested",
+                    "interrupt_requested": True,
+                    "deduplicated": result == "duplicate",
+                },
+                status_code=202,
             )
 
-        @app.get("/api/run")
-        def api_run(run: str) -> JSONResponse:
-            live = self._runs.get(run)
-            if live is None:
-                return JSONResponse({"error": "unknown run"}, status_code=404)
-            return JSONResponse(live.run_detail())
+        @app.get("/api/session/state")
+        def api_session_state(timeline_since: int = 0) -> JSONResponse:
+            return JSONResponse(
+                self._state.session_detail(timeline_since=timeline_since)
+            )
 
-        @app.get("/api/run/transcript")
-        def api_transcript(run: str, since: int = 0) -> JSONResponse:
-            live = self._runs.get(run)
-            events = live.events_since(since) if live else []
-            return JSONResponse({"events": events})
+        @app.get("/api/session/primitives")
+        def api_primitives() -> JSONResponse:
+            try:
+                primitives = self._state.primitive_specs()
+            except InteractionUnavailableError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
+            return JSONResponse({"primitives": primitives})
 
-        @app.get("/api/run/frame")
-        def api_frame(run: str, kind: str = "agent", t: str = "") -> Response:
-            live = self._runs.get(run)
-            png = live.frame(kind) if live else None
-            if png is None:
+        @app.post("/api/session/primitive")
+        def api_execute_primitive(
+            payload: Any = Body(default=None),
+        ) -> JSONResponse:
+            if not isinstance(payload, dict):
+                return JSONResponse(
+                    {"error": "request body must be a JSON object"},
+                    status_code=422,
+                )
+            name = payload.get("name")
+            arguments = payload.get("arguments")
+            if not isinstance(name, str) or not name.strip():
+                return JSONResponse(
+                    {"error": "name must be a non-empty string"},
+                    status_code=422,
+                )
+            if not isinstance(arguments, dict):
+                return JSONResponse(
+                    {"error": "arguments must be a JSON object"},
+                    status_code=422,
+                )
+            try:
+                tool_result = self._state.execute_primitive(name, arguments)
+            except InteractionUnavailableError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
+            except PrimitiveArgumentError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=422)
+            except PrimitiveConfigError as exc:
+                logger.error("Dashboard primitive configuration error: %s", exc)
+                return JSONResponse({"error": str(exc)}, status_code=500)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=403)
+            result = tool_result.to_dict()
+            if isinstance(result, dict) and result.get("error") is not None:
+                error = " ".join(str(result["error"]).split())[:500]
+                return JSONResponse(
+                    {"error": error or "primitive execution failed"},
+                    status_code=422,
+                )
+            return JSONResponse({"ok": True})
+
+        @app.get("/api/session/transcript")
+        def api_transcript(since: int = 0) -> JSONResponse:
+            return JSONResponse({"events": self._state.events_since(since)})
+
+        @app.get("/api/session/frame")
+        def api_frame(kind: str) -> Response:
+            frame = self._state.frame(kind)
+            if frame is None:
                 return Response(status_code=404)
-            return Response(png, media_type="image/png")
+            return Response(frame, media_type="image/png")
 
-        @app.get("/api/run/video")
-        def api_video(run: str) -> Response:
-            live = self._runs.get(run)
-            if live is None or not live.has_video():
+        @app.get("/api/session/video")
+        def api_video() -> Response:
+            if not self._state.has_video():
                 return Response(status_code=404)
             return FileResponse(
-                live.video_path,
+                self._state.video_path,
                 media_type="video/mp4",
                 headers={"Cache-Control": "no-store, max-age=0"},
             )
 
-        @app.get("/api/run/action-video")
-        def api_action_video(run: str, step: int) -> Response:
-            live = self._runs.get(run)
-            path = live.action_video_path(step) if live else None
+        @app.get("/api/session/action-video")
+        def api_action_video(step: int) -> Response:
+            path = self._state.action_video_path(step)
             if path is None:
                 return Response(status_code=404)
             return FileResponse(
@@ -173,23 +320,21 @@ class DashboardServer:
                 headers={"Cache-Control": "no-store, max-age=0"},
             )
 
-        @app.get("/api/stream")
-        def api_stream(run: str) -> StreamingResponse:
+        @app.get("/api/session/stream")
+        def api_stream() -> StreamingResponse:
             async def gen():
+                version = -1
                 while True:
-                    live = self._runs.get(run)
-                    if live is not None:
-                        yield f"data: {json.dumps(live.snapshot())}\n\n"
-                    else:
+                    version, snapshot = await asyncio.to_thread(
+                        self._state.wait_for_snapshot,
+                        version,
+                        timeout=15.0,
+                    )
+                    if snapshot is None:
                         yield ": keepalive\n\n"
-                    await asyncio.sleep(0.1)
+                    else:
+                        yield f"data: {json.dumps(snapshot)}\n\n"
 
             return StreamingResponse(gen(), media_type="text/event-stream")
 
         return app
-
-
-def _free_port(host: str) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
-        return int(s.getsockname()[1])

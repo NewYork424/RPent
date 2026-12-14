@@ -1,84 +1,45 @@
-"""LIBERO + OpenPI tool implementation."""
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""LIBERO scripted and model-based tool implementation."""
+
 from __future__ import annotations
 
 import json
-import os
+import re
+import threading
+from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-import imageio.v2 as imageio
 import numpy as np
+from pydantic import Field
 
+from components.models.molmo.client import MolmoClient
+from components.models.sam3.client import Sam3Client
 from robots.libero.env_client import LiberoEnvClient
-from rpent.utils.logging import get_logger, get_output_dir
-from rpent.utils.sam3_client import Sam3Client
-from rpent.utils.vla_client import VLAClient
+from rpent.session import EnvState, StepRecord
+from rpent.session.env_capture import CapturingEnvClient
+from rpent.tools import Tool, ToolResult, tool
+from rpent.utils.logging import get_logger
 
-logger = get_logger("libero")
+if TYPE_CHECKING:
+    from components.sim.libero.wam_client import LiberoWAMClient
+    from rpent.components.models.client import BaseVLAClient
 
-ARTIFACT_LAYOUT: dict[tuple[str | None, str | None, str], str] = {
-    ("agentview", "low", "policy_image"): "images/image_{step:02d}.png",
-    ("agentview", "low", "image"): "images_cam/image_cam_{step:02d}.png",
-    ("agentview", "low", "depth"): "depths/depth_{step:02d}.npy",
-    ("agentview", "low", "world"): "world/world_{step:02d}.npy",
-    ("agentview", "low", "metadata"): "camera_meta.json",
-    ("agentview", "high", "image"): "images_cam_hi/image_cam_hi_{step:02d}.png",
-    ("agentview", "high", "world"): "world_hi/world_hi_{step:02d}.npy",
-    ("wrist", "low", "image"): "images_wrist/image_wrist_{step:02d}.png",
-    ("wrist", "low", "depth"): "depths_wrist/depth_wrist_{step:02d}.npy",
-    ("wrist", "low", "world"): "world_wrist/world_wrist_{step:02d}.npy",
-    ("wrist", "low", "metadata"): "wrist_meta/wrist_meta_{step:02d}.json",
-    ("wrist", "high", "image"): "images_wrist_hi/image_wrist_hi_{step:02d}.png",
-    ("wrist", "high", "world"): "world_wrist_hi/world_wrist_hi_{step:02d}.npy",
-    (None, None, "states"): "states.json",
-    (None, None, "episode_video"): "episode.mp4",
-    (None, None, "segments"): "segments",
-    (None, None, "action_videos"): "action_videos",
-}
-ARTIFACT_DIRECTORIES: tuple[str, ...] = (
-    "images",
-    "images_cam",
-    "depths",
-    "world",
-    "images_cam_hi",
-    "world_hi",
-    "images_wrist",
-    "depths_wrist",
-    "world_wrist",
-    "wrist_meta",
-    "images_wrist_hi",
-    "world_wrist_hi",
-    "segments",
-    "action_videos",
-)
-
-
-def artifact_path(
-    output_dir: str | os.PathLike[str],
-    kind: str,
-    *,
-    step: int | None = None,
-    camera: str | None = None,
-    resolution: str | None = None,
-) -> Path:
-    """Resolve one artifact path from the shared layout.
-
-    ``kind`` identifies the artifact; the remaining fields are optional
-    qualifiers and must be passed by keyword to avoid mixing them up.
-    """
-    return Path(output_dir) / _artifact_relative_path(step, camera, resolution, kind)
-
-
-def _artifact_relative_path(
-    step: int | None,
-    camera: str | None,
-    resolution: str | None,
-    kind: str,
-) -> str:
-    template = ARTIFACT_LAYOUT[(camera, resolution, kind)]
-    if step is None and "{step" in template:
-        raise ValueError(f"{kind} artifact requires a step")
-    return template.format(step=step)
+logger = get_logger("libero_tools")
 
 
 def _normalize_xyz(xyz):
@@ -91,29 +52,38 @@ def _normalize_xyz(xyz):
 
 
 class LiberoPrimitives:
-    """Wraps a single-env LIBERO-shaped env + VLA policy with primitive-
+    """Wraps a single-env LIBERO-shaped env + action model with primitive-
     level methods.
 
-    ``pi0_pick`` and ``pi0_doubled`` override ``obs['task_descriptions']``
-    with a sub-instruction. ``move_to`` and friends are scripted (no VLM
+    ``pi0_pick`` and ``pi0_doubled`` pass a sub-instruction to the policy.
+    ``move_to`` and friends are scripted (no VLM
     call) and drive the underlying OSC controller directly.
     """
 
     def __init__(
         self,
-        env: LiberoEnvClient,
-        model: VLAClient,
+        env: LiberoEnvClient | CapturingEnvClient,
+        model: BaseVLAClient | LiberoWAMClient | None,
         sam3_client: Sam3Client,
+        check_cancelled: Callable[[], None],
+        molmo_client: MolmoClient | None = None,
+        policy_kind: str | None = "vla",
     ):
         self.env = env
         self.model = model
+        self.policy_kind = policy_kind
         self._sam3_client = sam3_client
+        self._segment_index_lock = threading.Lock()
+        self._segment_index = 0
+        #: Only a Flash Mode replay reads this; other runs never start Molmo.
+        self.molmo_client = molmo_client
+        self._check_cancelled = check_cancelled
         self._last_obs = None
         self._last_obs_eef_pos = None
         self._last_obs_eef_z = None
         self._last_obs_gripper = None
         # Per-env-step frame buffer for diagnostic video rendering.
-        # Toggled via start_recording() / stop_recording_and_save().
+        # Toggled via start_recording() / stop_recording().
         self._recording = False
         self._frames = []
 
@@ -128,22 +98,14 @@ class LiberoPrimitives:
     def recorded_frame_count(self) -> int:
         return len(self._frames)
 
-    def stop_recording_and_save(self, path: str, fps: int = 20):
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        n = len(self._frames)
-        if n > 0:
-            imageio.mimwrite(path, self._frames, fps=fps)
+    def stop_recording(self) -> list[np.ndarray]:
+        frames = list(self._frames)
         self._recording = False
         self._frames = []
-        return {"path": path, "n_frames": n}
+        return frames
 
-    def save_frame_slice(self, start: int, path: str, fps: int = 20):
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        frames = list(self._frames[int(start):])
-        n = len(frames)
-        if n > 0:
-            imageio.mimwrite(path, frames, fps=fps)
-        return {"path": path, "n_frames": n, "fps": fps}
+    def frame_slice(self, start: int) -> list[np.ndarray]:
+        return list(self._frames[int(start) :])
 
     def set_obs(self, obs):
         self._last_obs = obs
@@ -158,44 +120,93 @@ class LiberoPrimitives:
 
     def reset(self):
         obs, info = self.env.reset()
+        if self.policy_kind == "wam":
+            self.model.reset()
         self.set_obs(obs)
         return self._last_obs, info
 
     def _step_env(self, action) -> None:
-        """Execute one action and update the cached observation and video."""
-        obs, _r, _t, _tr, _i = self.env.step(action)
+        """Execute one env action between cancellation checkpoints."""
+        self._check_cancelled()
+        obs, *_ = self.env.step(action)
         self.set_obs(obs)
         if self._recording:
             self.record_frame(obs)
 
-    def _vlm_chunk(self, instruction: str):
-        """One model forward + ``chunk_size`` env steps. Overrides prompt."""
-        # Stash & override task_descriptions (one prompt).
-        original_td = self._last_obs.get("task_descriptions")
-        self._last_obs["task_descriptions"] = instruction
-        self._last_obs.setdefault("extra_view_images", None)
+    def execute_action(self, values: list[float]) -> ToolResult:
+        """Execute one native action and refresh observations and recording."""
+        action = self.env.validate_action(values)
+        self._step_env(action)
+        return ToolResult(data={"executed_steps": 1})
 
-        actions, _ = self.model.predict_action_batch(self._last_obs, mode="eval")
-        # actions: [chunk_size, action_dim] The whole chunk
-        # runs in a single env.chunk_step RPC; the env owns the per-step
-        # loop server-side.
-        if not self._recording:
-            chunk_obs,  _r, _t, _tr, _i = self.env.chunk_step(actions)
-            obs = chunk_obs[-1] if self.env.return_all_frames else chunk_obs
-        else:
-            chunk_obs,  _r, _t, _tr, _i = self.env.chunk_step(
-                actions, return_all_frames=True
+    def reset_episode(self, reason: str = "") -> dict:
+        """Restart an episode and return an explore-tool-compatible result."""
+        self.reset()
+        return {
+            "action": "reset",
+            "reason": reason,
+            "libero_terminated": self.env.terminated or self.env.truncated,
+        }
+
+    def _vlm_chunk(self, instruction: str, *, raw_obs: dict | None = None):
+        """Predict and execute one action chunk with a request-local instruction."""
+        self._check_cancelled()
+        capturing = isinstance(self.env, CapturingEnvClient)
+        policy_obs = (self._last_obs if raw_obs is None else raw_obs).copy()
+        policy_obs["task_descriptions"] = instruction
+        policy_obs.setdefault("extra_view_images", None)
+        prediction = self.env.prediction(instruction) if capturing else nullcontext()
+        with prediction:
+            actions = self.model.predict(policy_obs, options={"mode": "eval"})
+            self._check_cancelled()
+            all_frames = self._recording
+            chunk_obs, *_ = self.env.chunk_step(
+                actions, return_all_frames=True if all_frames else None
             )
+        if not all_frames:
+            self.set_obs(chunk_obs[-1] if self.env.return_all_frames else chunk_obs)
+        else:
+            self.set_obs(chunk_obs[-1])
             for obs in chunk_obs:
                 self.record_frame(obs)
-            obs = chunk_obs[-1]
-        self.set_obs(obs)
-        # Restore original task_descriptions on the obs dict for fairness
-        # with future steps (no leaked state if caller switches primitives).
-        if original_td is not None:
-            self._last_obs["task_descriptions"] = original_td
         return self._last_obs
 
+    @tool(requires_action_model=True)
+    def wam_act(
+        self,
+        prompt: Annotated[str, Field(min_length=1)] | None = None,
+        *,
+        max_chunks: Annotated[int, Field(strict=True, ge=1, le=4)] = 1,
+    ) -> ToolResult:
+        """Execute bounded WAM action chunks on current observations. Omit prompt for the native task, or supply a subtask for this call. Inspect the resulting state before continuing; predictions do not establish task success. Episode termination prevents the next chunk, not remaining actions within the current chunk.
+
+        Args:
+            prompt: Concrete instruction for this call; omit or null for the native task.
+            max_chunks: One to four predictions before planner feedback (default 1).
+        """
+        if prompt is not None and (not isinstance(prompt, str) or not prompt.strip()):
+            raise ValueError("prompt must be a non-empty instruction or null")
+        if type(max_chunks) is not int or not 1 <= max_chunks <= 4:
+            raise ValueError("max_chunks must be an integer between 1 and 4")
+        chunks = 0
+        while chunks < max_chunks and not (self.env.terminated or self.env.truncated):
+            self._check_cancelled()
+            self._vlm_chunk(
+                prompt if prompt is not None else self._last_obs["task_descriptions"],
+                raw_obs=self.env.raw_obs(),
+            )
+            chunks += 1
+        return ToolResult(
+            data={
+                "model": self.model.wam.model_meta["backend"],
+                "chunks": chunks,
+                "success": self.env.terminated,
+                "terminated": self.env.terminated,
+                "truncated": self.env.truncated,
+            }
+        )
+
+    @tool(requires_action_model=True)
     def pi0_pick(
         self,
         prompt: str,
@@ -203,12 +214,18 @@ class LiberoPrimitives:
         max_chunks: int = 24,
         lift_thresh: float = 0.05,
         gripper_closed_thresh: float = 0.06,
-    ) -> dict:
-        """Closed-loop Pi0.5 pick driven by ``prompt`` as the VLA instruction.
+        gripper_open_thresh: float = 0.0,
+        descent_thresh: float = 0.1,
+    ) -> ToolResult:
+        """Pi0.5 closed-loop pick. Use it for the grasp; YOU then do every move_to and release. Use modest max_chunks and verify the grasp from EEF lift, gripper closure, and available images.
 
-        Success := eef lifted by >= ``lift_thresh`` AND gripper_opening
-        below ``gripper_closed_thresh``. Terminates early on libero
-        ``terminated`` (official success) or ``max_chunks``.
+        Args:
+            prompt: Pi0 prompt (e.g. 'pick up the akita black bowl').
+            max_chunks: Action-chunk budget (default 24)
+            lift_thresh: EEF post-descent ascent threshold for success, m (default 0.05)
+            gripper_closed_thresh: Finger-separation closed threshold (default 0.06)
+            gripper_open_thresh: Minimum finger separation accepted as a held object (default 0.0)
+            descent_thresh: Required descent before lift detection, m (default 0.10)
         """
         instr = prompt
         start_z = self._last_obs_eef_z
@@ -235,53 +252,54 @@ class LiberoPrimitives:
                 post_min_peak_z = z  # reset after a new deeper min
             else:
                 post_min_peak_z = max(post_min_peak_z, z)
-            if (start_z - min_z) >= 0.10:  # descended ≥ 10 cm — committed to grasp
+            if (start_z - min_z) >= descent_thresh:
                 descent_done = True
             min_grip = min(min_grip, grip)
             last_grip = grip
             ascended = (post_min_peak_z - min_z) >= lift_thresh
-            closed = grip < gripper_closed_thresh
+            closed = gripper_open_thresh <= grip < gripper_closed_thresh
             if descent_done and ascended and closed:
                 success = True
                 break
-            if self.env.episode_terminated or self.env.episode_truncated:
-                success = self.env.episode_terminated
+            if self.env.terminated or self.env.truncated:
+                success = self.env.terminated
                 break
 
-        return {
-            "name": "pick",
-            "instruction": instr,
-            "success": success,
-            "chunks_used": chunks_used,
-            "max_chunks": max_chunks,
-            "peak_lift_m": post_min_peak_z - min_z,  # actual post-descent ascent
-            "min_gripper_opening": min_grip,
-            "final_gripper_opening": last_grip,
-            "libero_terminated": self.env.episode_terminated,
-            "diagnostics": {
-                "start_eef_z": round(start_z, 4),
-                "peak_eef_z": round(peak_z, 4),
-                "min_eef_z": round(min_z, 4),
-                "post_min_peak_z": round(post_min_peak_z, 4),
-                "descent_m": round(start_z - min_z, 4),
-                "post_min_ascent_m": round(post_min_peak_z - min_z, 4),
-                "descent_done": descent_done,
-                "lift_thresh": lift_thresh,
-                "gripper_closed_thresh": gripper_closed_thresh,
-            },
-        }
+        return ToolResult(
+            data={
+                "name": "pick",
+                "instruction": instr,
+                "success": success,
+                "chunks_used": chunks_used,
+                "max_chunks": max_chunks,
+                "peak_lift_m": post_min_peak_z - min_z,
+                "min_gripper_opening": min_grip,
+                "final_gripper_opening": last_grip,
+                "terminated": self.env.terminated,
+                "truncated": self.env.truncated,
+                "diagnostics": {
+                    "start_eef_z": round(start_z, 4),
+                    "peak_eef_z": round(peak_z, 4),
+                    "min_eef_z": round(min_z, 4),
+                    "post_min_peak_z": round(post_min_peak_z, 4),
+                    "descent_m": round(start_z - min_z, 4),
+                    "post_min_ascent_m": round(post_min_peak_z - min_z, 4),
+                    "descent_done": descent_done,
+                    "lift_thresh": lift_thresh,
+                    "gripper_closed_thresh": gripper_closed_thresh,
+                    "gripper_open_thresh": gripper_open_thresh,
+                    "descent_thresh": descent_thresh,
+                },
+            }
+        )
 
-    def pi0_doubled(
-        self,
-        prompt: str,
-        *,
-        max_chunks: int = 20,
-    ) -> dict:
-        """Closed-loop Pi0.5 contact skill.
+    @tool(requires_action_model=True)
+    def pi0_doubled(self, prompt: str, *, max_chunks: int = 20) -> ToolResult:
+        """Pi0.5 closed-loop contact skill for non-pick interactions (e.g. stove/knob/button/short push). Returned success/task_success only mirrors official termination; for intermediate contact skills, success=false does not necessarily mean the contact interaction failed. Inspect image/state evidence. Do not use it as a general pick/place shortcut.
 
-        Intended for non-pick contact interactions such as turning knobs,
-        toggling stoves, or short pushes. Success is the official LIBERO
-        termination predicate, not a private object-pose oracle.
+        Args:
+            prompt: Contact-skill prompt, e.g. 'turn on the stove'.
+            max_chunks: Action-chunk budget (default 20)
         """
         instr = prompt
         task_success = False
@@ -290,31 +308,32 @@ class LiberoPrimitives:
         for c in range(max_chunks):
             self._vlm_chunk(instr)
             chunks_used = c + 1
-            if self.env.episode_terminated or self.env.episode_truncated:
-                task_success = self.env.episode_terminated
+            if self.env.terminated or self.env.truncated:
+                task_success = self.env.terminated
                 break
 
-        return {
-            "name": "pi0_doubled",
-            "instruction": instr,
-            "success": task_success,
-            "task_success": task_success,
-            "contact_skill_executed": chunks_used > 0,
-            "chunks_used": chunks_used,
-            "max_chunks": max_chunks,
-            "libero_terminated": self.env.episode_terminated,
-            "diagnostics": {
-                "mode": "contact_skill_success_by_libero_terminated",
-                "success_meaning": (
-                    "`success` mirrors official LIBERO task termination only; "
-                    "for intermediate contact skills, inspect image/state evidence."
-                ),
-            },
-        }
+        return ToolResult(
+            data={
+                "name": "pi0_doubled",
+                "instruction": instr,
+                "success": task_success,
+                "task_success": task_success,
+                "contact_skill_executed": chunks_used > 0,
+                "chunks_used": chunks_used,
+                "max_chunks": max_chunks,
+                "terminated": self.env.terminated,
+                "truncated": self.env.truncated,
+                "diagnostics": {
+                    "mode": "contact_skill_success_by_termination",
+                    "success_meaning": "`success` mirrors official LIBERO task termination only; for intermediate contact skills, inspect image/state evidence.",
+                },
+            }
+        )
 
+    @tool
     def move_to(
         self,
-        xyz,
+        xyz: Annotated[list[float], Field(min_length=3, max_length=3)],
         *,
         max_steps: int = 80,
         gripper: float = -1.0,
@@ -322,60 +341,96 @@ class LiberoPrimitives:
         tol: float = 0.012,
         action_scale: float = 0.05,
         target_yaw: float | None = None,
-        yaw_step_clip: float = 0.10,
-    ) -> dict:
-        """Scripted EEF servo to a world-frame target xyz.
+        yaw_step_clip: float = 0.1,
+        yaw_tol: float = 0.02,
+    ) -> ToolResult:
+        """Scripted EEF servo to a world-frame XYZ target via the OSC controller. Holds orientation unless target_yaw is supplied; then both position and yaw must converge. Use rotate_pitch or move_pose for pitch changes. gripper: -1 = open, +1 = close. NEVER command a single move_to with |Δxy| > 0.30 — OSC flips IK and the run corrupts; split long traversal into 2-3 mid waypoints at carry z.
 
-        Sends 7-D delta actions; the env's underlying OSC_POSE controller
-        interprets ``action[:3] ∈ [-1, 1]`` as a per-step desired delta scaled
-        by ``action_scale`` (so ``action=1.0`` -> ~5 cm per env step).
-        ``gripper``: +1.0 keeps it closed (holding object), -1.0 opens.
+        Args:
+            xyz: World-frame target [x, y, z] in meters
+            gripper: Gripper command: -1 open, +1 close (default -1)
+            tol: Position tolerance, m (default 0.012)
+            step_clip: Per-step Δxyz cap before action_scale, m (default 0.025)
+            max_steps: Step budget (default 80)
+            action_scale: OSC action scale (default 0.05)
+            target_yaw: Optional world-frame yaw target in radians
+            yaw_step_clip: Per-step yaw clip, rad (default 0.10)
+            yaw_tol: Positive finite yaw tolerance, rad (default 0.02)
         """
+        if not np.isfinite(yaw_tol) or yaw_tol <= 0:
+            raise ValueError("yaw_tol must be finite and greater than zero")
+
+        def yaw_error() -> float | ToolResult:
+            from scipy.spatial.transform import Rotation as _R
+
+            q = self.env.raw_obs()["robot0_eef_quat"]
+            matrix = _R.from_quat(q).as_matrix()
+            # The local X axis is unit length. Below a 1e-6 horizontal
+            # projection (about 1e-6 rad from vertical), its heading is
+            # ill-conditioned; do not feed it to atan2 or claim convergence.
+            if np.hypot(matrix[0, 0], matrix[1, 0]) < 1e-6:
+                return ToolResult(
+                    data={
+                        "error": "Cannot control yaw: EEF local X axis is nearly vertical "
+                        "(horizontal projection < 1e-6). Reorient the EEF before retrying.",
+                        "name": "move_to",
+                    }
+                )
+            # World yaw; Euler zyx reverses its sign for gripper-down poses.
+            yaw = float(np.arctan2(matrix[1, 0], matrix[0, 0]))
+            return (float(target_yaw) - yaw + np.pi) % (2 * np.pi) - np.pi
+
         target = np.asarray(_normalize_xyz(xyz), dtype=np.float32)
         traj = []
         for step in range(max_steps):
             cur = self._last_obs_eef_pos
             diff = target - cur
             dist = float(np.linalg.norm(diff))
-            traj.append({
-                "step": step,
-                "eef_pos": [round(float(x), 4) for x in cur],
-                "dist_to_target_m": round(dist, 4),
-            })
-            if dist < tol:
+            traj.append(
+                {
+                    "step": step,
+                    "eef_pos": [round(float(x), 4) for x in cur],
+                    "dist_to_target_m": round(dist, 4),
+                }
+            )
+            err = yaw_error() if target_yaw is not None else 0.0
+            if isinstance(err, ToolResult):
+                return err
+            if dist < tol and abs(err) < yaw_tol:
                 break
             step_dxyz = np.clip(diff, -step_clip, step_clip)
             action = np.zeros(7, dtype=np.float32)
             action[:3] = step_dxyz / action_scale  # -> roughly [-0.5, 0.5]
             action[:3] = np.clip(action[:3], -1.0, 1.0)
             if target_yaw is not None:
-                # add wrist yaw control via action[5] (z-axis axis-angle).
-                # NOTE: extract world yaw via atan2(R[1,0], R[0,0]), NOT
-                # as_euler('zyx')[0] — the latter returns -world_yaw for
-                # gripper-down configs (R[2,2]≈-1) and silently flips the
-                # commanded rotation direction. See feedback_rotate_wrist_yaw_sign.
-                from scipy.spatial.transform import Rotation as _R
-                q = self.env.raw_obs()["robot0_eef_quat"]
-                _R_mat = _R.from_quat([q[0], q[1], q[2], q[3]]).as_matrix()
-                cur_yaw = float(np.arctan2(_R_mat[1, 0], _R_mat[0, 0]))
-                err = (float(target_yaw) - cur_yaw + np.pi) % (2 * np.pi) - np.pi
                 step_dyaw = float(np.clip(err, -yaw_step_clip, yaw_step_clip))
                 action[5] = float(np.clip(step_dyaw / 0.10, -1.0, 1.0))
             action[6] = gripper
             self._step_env(action)
-            if self.env.episode_terminated or self.env.episode_truncated:
+            if self.env.terminated or self.env.truncated:
                 break
         final = self._last_obs_eef_pos
-        return {
-            "name": "move_to",
-            "target_xyz": [float(x) for x in target],
-            "final_eef_pos": [round(float(x), 4) for x in final],
-            "final_dist_m": round(float(np.linalg.norm(target - final)), 4),
-            "steps_used": len(traj),
-            "max_steps": max_steps,
-            "libero_terminated": self.env.episode_terminated,
-        }
+        result = ToolResult(
+            data={
+                "name": "move_to",
+                "target_xyz": [float(x) for x in target],
+                "final_eef_pos": [round(float(x), 4) for x in final],
+                "final_dist_m": round(float(np.linalg.norm(target - final)), 4),
+                "steps_used": len(traj),
+                "max_steps": max_steps,
+                "terminated": self.env.terminated,
+                "truncated": self.env.truncated,
+            }
+        )
 
+        if target_yaw is not None:
+            err = yaw_error()
+            if isinstance(err, ToolResult):
+                return err
+            result.data["final_yaw_error_rad"] = round(float(err), 4)
+        return result
+
+    @tool
     def rotate_wrist(
         self,
         *,
@@ -384,23 +439,25 @@ class LiberoPrimitives:
         gripper: float = 1.0,
         max_steps: int = 40,
         tol: float = 0.02,
-        step_clip: float = 0.10,
-    ) -> dict:
-        """Rotate wrist around world z-axis. Provide EITHER target_yaw (absolute)
-        or delta_yaw (relative, applied as a single rotation goal).
+        step_clip: float = 0.1,
+        pos_tol: float = 0.03,
+    ) -> ToolResult:
+        """Rotate the wrist around the world Z-axis. Provide either target_yaw (absolute) or delta_yaw (relative). Holds xyz fixed by servoing back to the entry pose; the result carries converged, position_hold_ok, and max_pos_drift_m.
 
-        Uses ``action[5]`` (axis-angle z component) to drive wrist yaw via the
-        OSC controller. Holds xyz pose constant during rotation.
-
-        Yaw is the world-frame z-rotation, recovered as
-        ``atan2(R[1,0], R[0,0])`` where R is the eef rotation matrix in the
-        world frame. (Note: ``as_euler('zyx')[0]`` returns the *negative*
-        of this value for gripper-down configurations because the Z-Y-X
-        decomposition picks the chart with γ ≈ π, flipping α. Bug fixed
-        2026-05-19 — previous implementation rotated the wrist in the
-        opposite direction of the commanded yaw.)
+        Args:
+            target_yaw: Absolute world-frame yaw target, rad
+            delta_yaw: Relative yaw delta, rad
+            gripper: Gripper command held during rotation (default +1)
+            max_steps: Step budget (default 40)
+            tol: Yaw tolerance, rad (default 0.02)
+            step_clip: Per-step yaw clip, rad (default 0.10)
+            pos_tol: Position-hold tolerance on max xyz drift, m (default 0.03)
         """
         from scipy.spatial.transform import Rotation as _R
+
+        # LIBERO OSC_POSE scaling: metres/radians per normalized action unit.
+        action_scale = 0.05
+        rot_scale = 0.5
 
         def _yaw_of(quat_xyzw):
             # robot0_eef_quat in libero+robosuite is xyzw (scipy convention).
@@ -416,12 +473,23 @@ class LiberoPrimitives:
         cur_quat = raw["robot0_eef_quat"]
         start_yaw = _yaw_of(cur_quat)
         if target_yaw is None and delta_yaw is None:
-            return {"name": "rotate_wrist", "error": "need target_yaw or delta_yaw"}
+            return ToolResult(
+                data={"error": "need target_yaw or delta_yaw", "name": "rotate_wrist"}
+            )
         if target_yaw is None:
             target_yaw = start_yaw + float(delta_yaw)
+        hold_xyz = np.array(self._last_obs_eef_pos, dtype=np.float32, copy=True)
+        max_drift = 0.0
+
+        def _record_drift() -> None:
+            nonlocal max_drift
+            drift = float(np.linalg.norm(self._last_obs_eef_pos - hold_xyz))
+            if drift > max_drift:
+                max_drift = drift
 
         traj = []
         for step in range(max_steps):
+            _record_drift()
             raw = self.env.raw_obs()
             cur_yaw = _yaw_of(raw["robot0_eef_quat"])
             err = float(target_yaw - cur_yaw)
@@ -430,25 +498,36 @@ class LiberoPrimitives:
             traj.append({"step": step, "yaw": round(cur_yaw, 4), "err": round(err, 4)})
             if abs(err) < tol:
                 break
+            cur_xyz = self._last_obs_eef_pos
             step_dyaw = float(np.clip(err, -step_clip, step_clip))
             action = np.zeros(7, dtype=np.float32)
-            action[5] = step_dyaw / 0.10  # scale to ~[-1,1] action range
-            action[5] = float(np.clip(action[5], -1.0, 1.0))
+            action[:3] = np.clip((hold_xyz - cur_xyz) / action_scale, -1.0, 1.0)
+            action[5] = float(np.clip(step_dyaw / rot_scale, -1.0, 1.0))
             action[6] = float(gripper)
             self._step_env(action)
-            if self.env.episode_terminated or self.env.episode_truncated:
+            if self.env.terminated or self.env.truncated:
                 break
         final_yaw = _yaw_of(self.env.raw_obs()["robot0_eef_quat"])
-        return {
-            "name": "rotate_wrist",
-            "start_yaw": round(start_yaw, 4),
-            "target_yaw": round(float(target_yaw), 4),
-            "final_yaw": round(final_yaw, 4),
-            "final_err": round(float((target_yaw - final_yaw + np.pi) % (2 * np.pi) - np.pi), 4),
-            "steps_used": len(traj),
-            "libero_terminated": self.env.episode_terminated,
-        }
+        final_err = float((target_yaw - final_yaw + np.pi) % (2 * np.pi) - np.pi)
+        _record_drift()
+        max_pos_drift_m = round(max_drift, 4)
+        return ToolResult(
+            data={
+                "name": "rotate_wrist",
+                "start_yaw": round(start_yaw, 4),
+                "target_yaw": round(float(target_yaw), 4),
+                "final_yaw": round(final_yaw, 4),
+                "final_err": round(final_err, 4),
+                "converged": abs(final_err) < tol,
+                "max_pos_drift_m": max_pos_drift_m,
+                "position_hold_ok": max_pos_drift_m <= pos_tol,
+                "steps_used": len(traj),
+                "terminated": self.env.terminated,
+                "truncated": self.env.truncated,
+            }
+        )
 
+    @tool
     def rotate_pitch(
         self,
         *,
@@ -457,82 +536,109 @@ class LiberoPrimitives:
         gripper: float = 1.0,
         max_steps: int = 40,
         tol: float = 0.02,
-        step_clip: float = 0.10,
-    ) -> dict:
-        """Tilt the gripper around the world X-axis ("pitch").
+        step_clip: float = 0.1,
+        pos_tol: float = 0.03,
+    ) -> ToolResult:
+        """Tilt the gripper around the world X-axis. Provide either target_pitch (absolute) or delta_pitch (relative). Holds xyz and yaw fixed by servoing back to the entry pose; the result carries converged, position_hold_ok, and max_pos_drift_m. Use before threading the gripper into a narrow opening whose front face normal is along world ±y (e.g. microwave cavity).
 
-        Pitch is defined as the angle between the eef z-axis and the
-        world -z direction, measured in the world yz-plane:
-
-            pitch = atan2(R[1, 2], -R[2, 2])
-
-        - pitch =  0       -> gripper z-axis aligned with world -z (default
-                              "gripper down" rest pose).
-        - pitch = +pi/2    -> gripper z-axis points in world +y (gripper
-                              "looking forward" along world +y).
-        - pitch = -pi/2    -> gripper z-axis points in world -y.
-
-        Driven by ``action[3]`` (axis-angle X component) of the OSC_POSE
-        controller. Sign verified empirically (probe_pitch.py 2026-05-19):
-        action[3]=+1.0 tilts eef z toward world +y, matching this pitch
-        definition with no sign flip.
-
-        Holds xyz, yaw, and gripper constant during rotation. Use BEFORE
-        threading the gripper into a narrow opening whose front face
-        normal is along world ±y (e.g. microwave cavity in libero_10 t9).
-
-        Provide EITHER ``target_pitch`` (absolute) or ``delta_pitch``
-        (relative). Both in radians.
+        Args:
+            target_pitch: Absolute world-frame pitch target, rad
+            delta_pitch: Relative pitch delta, rad
+            gripper: Gripper command held during rotation (default +1)
+            max_steps: Step budget (default 40)
+            tol: Pitch tolerance, rad (default 0.02)
+            step_clip: Per-step pitch clip, rad (default 0.10)
+            pos_tol: Position-hold tolerance on max xyz drift, m (default 0.03)
         """
         from scipy.spatial.transform import Rotation as _R
+
+        # LIBERO OSC_POSE scaling: metres/radians per normalized action unit.
+        action_scale = 0.05
+        rot_scale = 0.5
 
         def _pitch_of(quat_xyzw):
             q = quat_xyzw
             R = _R.from_quat([q[0], q[1], q[2], q[3]]).as_matrix()
             return float(np.arctan2(R[1, 2], -R[2, 2]))
 
+        def _yaw_of(quat_xyzw):
+            q = quat_xyzw
+            R = _R.from_quat([q[0], q[1], q[2], q[3]]).as_matrix()
+            return float(np.arctan2(R[1, 0], R[0, 0]))
+
         raw = self.env.raw_obs()
-        start_pitch = _pitch_of(raw["robot0_eef_quat"])
+        start_quat = raw["robot0_eef_quat"]
+        start_pitch = _pitch_of(start_quat)
         if target_pitch is None and delta_pitch is None:
-            return {"name": "rotate_pitch",
-                    "error": "need target_pitch or delta_pitch"}
+            return ToolResult(
+                data={
+                    "error": "need target_pitch or delta_pitch",
+                    "name": "rotate_pitch",
+                }
+            )
         if target_pitch is None:
             target_pitch = start_pitch + float(delta_pitch)
+        start_yaw = _yaw_of(start_quat)
+        hold_xyz = np.array(self._last_obs_eef_pos, dtype=np.float32, copy=True)
+        max_drift = 0.0
+
+        def _record_drift() -> None:
+            nonlocal max_drift
+            drift = float(np.linalg.norm(self._last_obs_eef_pos - hold_xyz))
+            if drift > max_drift:
+                max_drift = drift
 
         traj = []
         for step in range(max_steps):
+            _record_drift()
             raw = self.env.raw_obs()
-            cur_pitch = _pitch_of(raw["robot0_eef_quat"])
+            cur_quat = raw["robot0_eef_quat"]
+            cur_pitch = _pitch_of(cur_quat)
             err = float(target_pitch - cur_pitch)
             err = (err + np.pi) % (2 * np.pi) - np.pi
-            traj.append({"step": step,
-                         "pitch": round(cur_pitch, 4),
-                         "err": round(err, 4)})
+            traj.append(
+                {"step": step, "pitch": round(cur_pitch, 4), "err": round(err, 4)}
+            )
             if abs(err) < tol:
                 break
+            cur_xyz = self._last_obs_eef_pos
+            cur_yaw = _yaw_of(cur_quat)
+            yaw_err = float((start_yaw - cur_yaw + np.pi) % (2 * np.pi) - np.pi)
             step_dpitch = float(np.clip(err, -step_clip, step_clip))
+            step_dyaw = float(np.clip(yaw_err, -step_clip, step_clip))
             action = np.zeros(7, dtype=np.float32)
-            action[3] = step_dpitch / 0.10
-            action[3] = float(np.clip(action[3], -1.0, 1.0))
+            action[:3] = np.clip((hold_xyz - cur_xyz) / action_scale, -1.0, 1.0)
+            action[3] = float(np.clip(step_dpitch / rot_scale, -1.0, 1.0))
+            action[5] = float(np.clip(step_dyaw / rot_scale, -1.0, 1.0))
             action[6] = float(gripper)
             self._step_env(action)
-            if self.env.episode_terminated or self.env.episode_truncated:
+            if self.env.terminated or self.env.truncated:
                 break
-        final_pitch = _pitch_of(self.env.raw_obs()["robot0_eef_quat"])
-        return {
-            "name": "rotate_pitch",
-            "start_pitch": round(start_pitch, 4),
-            "target_pitch": round(float(target_pitch), 4),
-            "final_pitch": round(final_pitch, 4),
-            "final_err": round(float(
-                (target_pitch - final_pitch + np.pi) % (2 * np.pi) - np.pi), 4),
-            "steps_used": len(traj),
-            "libero_terminated": self.env.episode_terminated,
-        }
+        final_quat = self.env.raw_obs()["robot0_eef_quat"]
+        final_pitch = _pitch_of(final_quat)
+        final_err = float((target_pitch - final_pitch + np.pi) % (2 * np.pi) - np.pi)
+        _record_drift()
+        max_pos_drift_m = round(max_drift, 4)
+        return ToolResult(
+            data={
+                "name": "rotate_pitch",
+                "start_pitch": round(start_pitch, 4),
+                "target_pitch": round(float(target_pitch), 4),
+                "final_pitch": round(final_pitch, 4),
+                "final_err": round(final_err, 4),
+                "converged": abs(final_err) < tol,
+                "max_pos_drift_m": max_pos_drift_m,
+                "position_hold_ok": max_pos_drift_m <= pos_tol,
+                "steps_used": len(traj),
+                "terminated": self.env.terminated,
+                "truncated": self.env.truncated,
+            }
+        )
 
+    @tool
     def move_pose(
         self,
-        xyz,
+        xyz: Annotated[list[float], Field(min_length=3, max_length=3)],
         *,
         target_pitch: float | None = None,
         target_yaw: float | None = None,
@@ -544,15 +650,21 @@ class LiberoPrimitives:
         ori_tol: float = 0.05,
         action_scale: float = 0.05,
         max_steps: int = 150,
-    ) -> dict:
-        """Servo position AND orientation (pitch + yaw) SIMULTANEOUSLY.
+    ) -> ToolResult:
+        """Servo position AND orientation (pitch + yaw) SIMULTANEOUSLY. Unlike move_to (holds orientation) + rotate_pitch (holds xyz), this co-varies xyz and wrist tilt every env.step. Use to thread cabinet-front / low-shelf poses where a decoupled position servo drives the wrist into an IK singularity and stalls.
 
-        Unlike ``move_to`` (holds orientation) + ``rotate_pitch`` (holds
-        xyz), this co-varies xyz and wrist tilt every env.step. Co-variation
-        lets the OSC controller thread cabinet-front-low poses where a
-        decoupled position servo (fixed gripper-down orientation) drives
-        the wrist into a singularity and stalls — mimicking pi0's curved
-        reach-in.
+        Args:
+            xyz: World-frame target [x, y, z] in meters
+            target_pitch: Absolute pitch target, rad
+            target_yaw: Absolute yaw target, rad
+            gripper: Gripper command held during the move (default -1)
+            step_clip: Per-step Δxyz cap, m (default 0.02)
+            pitch_step: Per-step pitch clip, rad (default 0.08)
+            yaw_step: Per-step yaw clip, rad (default 0.08)
+            tol: Position tolerance, m (default 0.012)
+            ori_tol: Orientation tolerance, rad (default 0.05)
+            action_scale: OSC action scale (default 0.05)
+            max_steps: Step budget (default 150)
         """
         from scipy.spatial.transform import Rotation as _R
 
@@ -572,43 +684,61 @@ class LiberoPrimitives:
             q = self.env.raw_obs()["robot0_eef_quat"]
             diff = target - cur
             dist = float(np.linalg.norm(diff))
-            p_err = 0.0 if target_pitch is None else \
-                float((target_pitch - _pitch_of(q) + np.pi) % (2 * np.pi) - np.pi)
-            y_err = 0.0 if target_yaw is None else \
-                float((target_yaw - _yaw_of(q) + np.pi) % (2 * np.pi) - np.pi)
-            traj.append({"step": step, "eef": [round(float(x), 4) for x in cur],
-                         "dist": round(dist, 4), "p_err": round(p_err, 3)})
+            p_err = (
+                0.0
+                if target_pitch is None
+                else float((target_pitch - _pitch_of(q) + np.pi) % (2 * np.pi) - np.pi)
+            )
+            y_err = (
+                0.0
+                if target_yaw is None
+                else float((target_yaw - _yaw_of(q) + np.pi) % (2 * np.pi) - np.pi)
+            )
+            traj.append(
+                {
+                    "step": step,
+                    "eef": [round(float(x), 4) for x in cur],
+                    "dist": round(dist, 4),
+                    "p_err": round(p_err, 3),
+                }
+            )
             if dist < tol and abs(p_err) < ori_tol and abs(y_err) < ori_tol:
                 break
             action = np.zeros(7, dtype=np.float32)
             sd = np.clip(diff, -step_clip, step_clip)
             action[:3] = np.clip(sd / action_scale, -1.0, 1.0)
-            action[3] = float(np.clip(np.clip(p_err, -pitch_step, pitch_step) / 0.10, -1.0, 1.0))
-            action[5] = float(np.clip(np.clip(y_err, -yaw_step, yaw_step) / 0.10, -1.0, 1.0))
+            action[3] = float(
+                np.clip(np.clip(p_err, -pitch_step, pitch_step) / 0.10, -1.0, 1.0)
+            )
+            action[5] = float(
+                np.clip(np.clip(y_err, -yaw_step, yaw_step) / 0.10, -1.0, 1.0)
+            )
             action[6] = float(gripper)
             self._step_env(action)
-            if self.env.episode_terminated or self.env.episode_truncated:
+            if self.env.terminated or self.env.truncated:
                 break
         final = self._last_obs_eef_pos
         fq = self.env.raw_obs()["robot0_eef_quat"]
-        return {
-            "name": "move_pose",
-            "final_eef_pos": [round(float(x), 4) for x in final],
-            "final_dist_m": round(float(np.linalg.norm(target - final)), 4),
-            "final_pitch": round(_pitch_of(fq), 4),
-            "steps_used": step + 1,
-            "libero_terminated": self.env.episode_terminated,
-        }
+        return ToolResult(
+            data={
+                "name": "move_pose",
+                "final_eef_pos": [round(float(x), 4) for x in final],
+                "final_dist_m": round(float(np.linalg.norm(target - final)), 4),
+                "final_pitch": round(_pitch_of(fq), 4),
+                "steps_used": step + 1,
+                "terminated": self.env.terminated,
+                "truncated": self.env.truncated,
+            }
+        )
 
-    def release(
-        self,
-        *,
-        max_steps: int = 20,
-    ) -> dict:
-        """Open gripper for ``max_steps`` env steps while keeping eef in place.
+    @tool
+    def release(self, *, max_steps: int = 20) -> ToolResult:
+        """Open the gripper for up to max_steps env steps while holding EEF in place. Triggers libero termination if the matching On/In predicate is met.
 
-        Returns once libero terminates (success) or step budget exhausted.
+        Args:
+            max_steps: Step budget (default 20)
         """
+        assert max_steps > 0, f"max_steps must be > 0, got {max_steps}"
         start_grip = self._last_obs_gripper
         peak_grip = start_grip
         for step in range(max_steps):
@@ -616,125 +746,158 @@ class LiberoPrimitives:
             action[6] = -1.0  # open
             self._step_env(action)
             peak_grip = max(peak_grip, self._last_obs_gripper)
-            if self.env.episode_terminated or self.env.episode_truncated:
+            if self.env.terminated or self.env.truncated:
                 break
-        return {
-            "name": "release",
-            "steps_used": step + 1,
-            "start_gripper_opening": round(start_grip, 4),
-            "peak_gripper_opening": round(peak_grip, 4),
-            "final_gripper_opening": round(self._last_obs_gripper, 4),
-            "libero_terminated": self.env.episode_terminated,
-        }
+        return ToolResult(
+            data={
+                "name": "release",
+                "steps_used": step + 1,
+                "start_gripper_opening": round(start_grip, 4),
+                "peak_gripper_opening": round(peak_grip, 4),
+                "final_gripper_opening": round(self._last_obs_gripper, 4),
+                "terminated": self.env.terminated,
+                "truncated": self.env.truncated,
+            }
+        )
 
-    def set_gripper(
-        self,
-        *,
-        gripper: float = -1.0,
-        steps: int = 5,
-    ) -> dict:
-        """Hold the current EEF pose and drive ``gripper`` for ``steps`` env steps."""
+    @tool
+    def set_gripper(self, *, gripper: float = -1.0, steps: int = 5) -> ToolResult:
+        """Hold the current EEF pose and drive the gripper command for `steps` env steps. Use to firm up a grip mid-carry.
+
+        Args:
+            gripper: Gripper command: -1 open, +1 close (default -1)
+            steps: Number of env steps (default 5)
+        """
         g = float(gripper)
         n = int(steps)
         for _ in range(n):
             action = np.zeros(7, dtype=np.float32)
             action[6] = g
             self._step_env(action)
-            if self.env.episode_terminated or self.env.episode_truncated:
+            if self.env.terminated or self.env.truncated:
                 break
-        return {
-            "name": "set_gripper",
-            "gripper": g,
-            "steps": n,
-            "libero_terminated": self.env.episode_terminated,
-        }
+        return ToolResult(
+            data={
+                "name": "set_gripper",
+                "gripper": g,
+                "steps": n,
+                "terminated": self.env.terminated,
+                "truncated": self.env.truncated,
+            }
+        )
 
     # ---- introspection helpers (for LLM-in-the-loop) ----
 
+    @tool(readonly=True, exclude=("state",))
     def segment(
         self,
         prompt: str = "",
-        camera: str = "agentview",
-        step: int | None = None,
-        point: list[int] | None = None,
+        camera: Literal["agentview", "wrist"] = "agentview",
+        step: Annotated[int, Field(json_schema_extra={"default": -1})] = -1,
+        point: Annotated[list[int], Field(min_length=2, max_length=2)] | None = None,
         min_score: float = 0.2,
-    ) -> dict:
-        """Call SAM3 on an existing image artifact without advancing the env.
+        *,
+        state: EnvState,
+    ) -> ToolResult:
+        """SAM3 visual segmentation over an existing run artifact. It never renders a new camera view. Provide exactly one text prompt or single positive point. A successful top-ranked mask is projected through the matching world map to produce world_xyz.
 
-        This tool deliberately does not render camera views or create wrist/high-res
-        artifacts. Errors are structured so the agent can continue with image
-        inspection and ``back_project``.
+        Args:
+            prompt: Object/text prompt to segment.
+            camera: Artifact camera to use (default agentview).
+            step: Step to segment; -1 = latest.
+            point: Optional single positive point as [row, col]. Mutually exclusive with prompt.
+            min_score: Minimum accepted mask score (default 0.2).
         """
-        nn = _latest_step() if step is None else int(step)
-        if nn is None:
-            return {"error": "no state entries; cannot select segment image"}
+        images: list[bytes] = []
+        try:
+            record = state.get(step)
+        except Exception as exc:
+            return ToolResult(data={"error": f"state step not available: {exc}"})
+        nn = record.step_idx
 
         camera = camera or "agentview"
         prompt = prompt.strip()
         has_prompt = bool(prompt)
         has_point = point is not None
         if has_prompt == has_point:
-            return {"error": "segment needs exactly one of prompt or point"}
+            return ToolResult(
+                data={"error": "segment needs exactly one of prompt or point"}
+            )
         try:
-            image_path, world_path, artifact_pairs = _select_segment_artifacts(
-                nn, camera
+            image_name, world_name, artifact_pairs = _select_segment_artifacts(
+                state, record, camera
             )
         except ValueError as e:
-            return {"error": str(e)}
-        if image_path is None:
-            return {
-                "error": "complete segment artifacts not found",
-                "step": nn,
-                "camera": camera,
-                "checked_paths": [
-                    str(path)
-                    for image, world in artifact_pairs
-                    for path in (image, world)
-                ],
-            }
+            return ToolResult(data={"error": str(e)})
+        if image_name is None or world_name is None:
+            return ToolResult(
+                data={
+                    "error": "complete segment artifacts not found",
+                    "step": nn,
+                    "camera": camera,
+                    "checked_artifacts": [
+                        name
+                        for (image, world) in artifact_pairs
+                        for name in (image, world)
+                        if name
+                    ],
+                }
+            )
 
         try:
             data = self._sam3_client.segment(
-                image_path,
+                state.load_bytes(image_name, step=nn),
                 text_prompt=prompt if has_prompt else None,
                 point=point,
                 min_score=min_score,
             )
         except ValueError as e:
-            return {
-                "error": str(e),
-                "step": nn,
-                "camera": camera,
-                "image_path": str(image_path),
-            }
+            return ToolResult(
+                data={
+                    "error": str(e),
+                    "step": nn,
+                    "camera": camera,
+                    "image_artifact": image_name,
+                }
+            )
         except Exception as e:
-            return {
-                "error": f"segmentation service call failed: {e}",
-                "step": nn,
-                "camera": camera,
-                "image_path": str(image_path),
-                "fallback": "Use manual visual localization and back_project.",
-            }
+            return ToolResult(
+                data={
+                    "error": f"segmentation service call failed: {e}",
+                    "step": nn,
+                    "camera": camera,
+                    "image_artifact": image_name,
+                    "fallback": "Use manual visual localization and back_project.",
+                }
+            )
 
-        out_dir = get_output_dir()
-        segment_path, overlay_candidate_path, segment_index = (
-            _next_segment_artifact_paths(out_dir, nn)
-        )
-        overlay_path = None
+        # Reserve an index before writing; failed saves leave gaps, never reuse.
+        with self._segment_index_lock:
+            segment_index = self._segment_index
+            self._segment_index += 1
+        segment_name = f"segment_{segment_index:02d}.json"
+        overlay_name = f"segment_overlay_{segment_index:02d}.png"
+        saved_overlay = None
         mask = data.mask
         if data.found and isinstance(mask, np.ndarray):
-            if world_path is None or not world_path.exists():
+            try:
+                world_map = state.load(world_name, step=nn)
+            except Exception as exc:
                 world_result = {
                     "world_xyz": None,
-                    "world_error": "world map artifact not found for selected image",
-                    "expected_world_path": str(world_path) if world_path else None,
+                    "world_error": f"world map artifact not available: {exc}",
+                    "expected_world_artifact": world_name,
                 }
             else:
-                world_result = _mask_to_world(mask, np.load(world_path))
-                world_result["world_path"] = str(world_path)
-            overlay_path = overlay_candidate_path
-            if not _write_segment_overlay(image_path, mask, overlay_path):
-                overlay_path = None
+                world_result = _mask_to_world(mask, world_map)
+                world_result["world_artifact"] = world_name
+            overlay = _make_segment_overlay(state.load(image_name, step=nn), mask)
+            if overlay is not None and state.save(
+                overlay_name,
+                overlay,
+                step=nn,
+            ):
+                saved_overlay = overlay_name
         else:
             world_result = {
                 "world_xyz": None,
@@ -747,7 +910,7 @@ class LiberoPrimitives:
             "camera": camera,
             "source_step": nn,
             "segment_index": segment_index,
-            "image_path": str(image_path),
+            "image_artifact": image_name,
             "min_score": min_score,
             "score": round(float(data.score), 3) if data.score is not None else None,
             "box": data.box,
@@ -760,103 +923,127 @@ class LiberoPrimitives:
         if not data.found:
             segment_blob["error"] = data.reason or "SAM3 found no mask"
         segment_blob.update(world_result)
-        segment_path.write_text(json.dumps(segment_blob, indent=2, default=str))
+        saved_segment = state.save(
+            segment_name,
+            segment_blob,
+            step=nn,
+        )
 
         result = {
             "found": data.found,
             "step": nn,
             "camera": camera,
-            "image_path": str(image_path),
-            "segment_path": str(segment_path),
+            "image_artifact": image_name,
             "score": segment_blob["score"],
             "box": segment_blob["box"],
             "world_xyz": segment_blob["world_xyz"],
             "world_error": segment_blob.get("world_error"),
         }
-        if "error" in segment_blob:
+        if saved_segment is None:
+            result["error"] = f"failed to persist segment artifact {segment_name}"
+            result["code"] = "segment_artifact_save_failed"
+            result["attempted_segment_artifact"] = segment_name
+            if "error" in segment_blob:
+                result["segmentation_error"] = segment_blob["error"]
+            result["fallback"] = "Use manual visual localization and back_project."
+        else:
+            result["segment_artifact"] = saved_segment
+        if saved_segment is not None and "error" in segment_blob:
             result["error"] = segment_blob["error"]
             result["fallback"] = "Use manual visual localization and back_project."
-        if overlay_path is not None and overlay_path.exists():
-            result["overlay_path"] = str(overlay_path)
-        return result
+        if saved_overlay is not None:
+            result["overlay_artifact"] = saved_overlay
+            images.append(state.load_bytes(saved_overlay, step=nn))
+        return ToolResult(data=result, images=images)
 
 
-# ---------------------------------------------------------------------------
-# State artifacts
-# ---------------------------------------------------------------------------
+def _is_primitive_action(name: object) -> bool:
+    """Whether ``name`` is a state-advancing LIBERO primitive.
 
-
-def _append_state(output_dir: str, blob: dict) -> None:
-    """Append *blob* to ``<output_dir>/states.json`` atomically."""
-    path = artifact_path(output_dir, "states")
-    tmp_path = path.parent / f"{path.name}.tmp"
-    if path.exists():
-        with open(path) as f:
-            states = json.load(f)
-    else:
-        states = []
-    states.append(blob)
-    with open(tmp_path, "w") as f:
-        json.dump(states, f, indent=2)
-    os.replace(tmp_path, path)
-
-
-def write_recipe_from_states(output_dir: str, recipe_tag: str) -> str:
-    """Find a command sequence that gets ``libero_terminated=True``.
-
-    Export non-error LIBERO primitive commands from ``states.json`` and
-    successful segment calls from ``segments/segment_*.json``.
+    A primitive is any non-read-only tool on :class:`LiberoPrimitives`;
+    read-only tools and non-strings read as ``False``.
     """
-    states_path = artifact_path(output_dir, "states")
-    if states_path.exists():
-        with open(states_path) as f:
-            states = json.load(f)
-    else:
-        states = []
+    if not isinstance(name, str):
+        return False
+    method = getattr(LiberoPrimitives, name, None)
+    return isinstance(method, Tool) and not method.readonly
 
+
+def write_recipe_from_states(
+    state: EnvState, recipe_tag: str, *, output_dir: Path | str
+) -> str:
+    """Find a command sequence that gets ``terminated=True``.
+
+    Export non-error LIBERO primitive commands and successful segment calls.
+    """
+    records = state.records()
+    last_reset = max(
+        (
+            record.step_idx
+            for record in records
+            if (
+                (record.command or {}).get("action") == "reset"
+                and not (isinstance(record.result, dict) and record.result.get("error"))
+            )
+        ),
+        default=-1,
+    )
     command_events = []
-    for step_idx, entry in enumerate(states):
-        if not entry:
+    for record in records:
+        if record.step_idx < last_reset:
             continue
-        command = entry.get("command")
-        if command is None:
-            continue
-        if command.get("action") not in PRIMITIVE_TOOL_NAMES:
-            continue
-        result = entry.get("result")
-        if isinstance(result, dict) and result.get("error"):
-            continue
-        command_events.append(((step_idx, -1), command))
+        command = record.command
+        result = record.result
+        if (
+            command is not None
+            and command.get("action") != "segment"
+            and _is_primitive_action(command.get("action"))
+            and not (isinstance(result, dict) and result.get("error"))
+        ):
+            command_events.append(((record.step_idx, -1), command))
 
-    for artifact in artifact_path(output_dir, "segments").glob("segment_*.json"):
-        with artifact.open() as f:
-            segment = json.load(f)
-        if segment.get("error"):
-            continue
-        if segment["mode"] == "text":
-            command = {
-                "action": "segment",
-                "prompt": segment["prompt"],
-                "camera": segment["camera"],
-            }
-        else:
-            command = {
-                "action": "segment",
-                "point": segment["point"],
-                "camera": segment["camera"],
-            }
-        source_step = int(segment["source_step"])
-        event_order = (source_step, int(segment["segment_index"]))
-        command_events.append((event_order, command))
+        for name in sorted(record.artifacts):
+            # Older public calls used geometry_segment_<namespace>_<index>.
+            # Internal geometry tags also contain the request index or part name.
+            if not name.endswith(".json") or not (
+                name.startswith("segment_")
+                or re.fullmatch(r"geometry_segment_[^_]+_[0-9]+\.json", name)
+            ):
+                continue
+            segment = state.load(name, step=record.step_idx)
+            if name.startswith("geometry_segment_") and "image_shape" not in segment:
+                continue
+            if segment.get("error") or segment.get("found") is False:
+                continue
+            index = int(
+                segment.get("segment_index", Path(name).stem.rsplit("_", 1)[-1])
+            )
+            segment_command = {"action": "segment", "camera": segment["camera"]}
+            if segment.get("prompt"):
+                segment_command["prompt"] = segment["prompt"]
+            if segment.get("point") is not None:
+                segment_command["point"] = segment["point"]
+                if "image_shape" in segment:
+                    segment_command["image_shape"] = segment["image_shape"]
+            if segment.get("min_score", 0.2) != 0.2:
+                segment_command["min_score"] = segment["min_score"]
+            command_events.append(((record.step_idx, index), segment_command))
 
-    recipe_path = os.path.join(output_dir, f"recipe_{recipe_tag}.jsonl")
-    tmp_path = recipe_path + ".tmp"
+    # Never publish a failed trajectory as a recipe. The environment trace is
+    # authoritative; an agent's self-reported finish status is not.
+    solved = any(
+        record.terminated for record in records if record.step_idx > last_reset
+    )
+    if not solved:
+        return ""
     command_events.sort(key=lambda event: event[0])
-    with open(tmp_path, "w") as f:
-        for _, command in command_events:
-            f.write(json.dumps(command, separators=(",", ":")) + "\n")
-    os.replace(tmp_path, recipe_path)
-    return recipe_path
+    recipe_name = f"{recipe_tag}_recipe.jsonl"
+    recipe_path = Path(output_dir) / recipe_name
+    recipe_path.parent.mkdir(parents=True, exist_ok=True)
+    recipe_path.write_text(
+        "".join(json.dumps(command) + "\n" for _, command in command_events)
+    )
+    return recipe_name
 
 
 def _metric_depth(depth: Any, camera_meta: dict) -> np.ndarray:
@@ -885,39 +1072,13 @@ def _world_from_depth(depth_metric: np.ndarray, camera_meta: dict) -> np.ndarray
     return (camera_points @ extrinsic.T)[..., :3]
 
 
-def dump_state(primitives: LiberoPrimitives, output_dir: str, step_idx: int,
-               log: dict | None = None) -> dict:
-    """Dump state snapshot, images, and depth for step *step_idx*.
-
-    Writes:
-      - ``<output_dir>/images/image_NN.png``       (Pi0-frame agentview)
-      - ``<output_dir>/images_cam/image_cam_NN.png`` (calibration-frame agentview)
-      - ``<output_dir>/depths/depth_NN.npy``        (metric depth, meters)
-      - ``<output_dir>/world/world_NN.npy``         (agentview world xyz map)
-      - ``<output_dir>/images_wrist/image_wrist_NN.png``
-      - ``<output_dir>/depths_wrist/depth_wrist_NN.npy``
-      - ``<output_dir>/world_wrist/world_wrist_NN.npy``
-      - ``<output_dir>/wrist_meta/wrist_meta_NN.json``
-      - high-res ``images_cam_hi`` / ``world_hi`` artifacts
-      - high-res ``images_wrist_hi`` / ``world_wrist_hi`` artifacts
-      - ``<output_dir>/camera_meta.json``           (static, once)
-      - appends the step blob to ``<output_dir>/states.json``
-
-    If *log* is provided (the return value of :func:`execute`), its
-    ``command``, ``result``, and ``elapsed_s`` fields are merged into the
-    step blob so a single entry captures everything.
-    """
-    for directory in ARTIFACT_DIRECTORIES:
-        (Path(output_dir) / directory).mkdir(parents=True, exist_ok=True)
-
-    agent_world_map = None
-    wrist_world_map = None
-    agent_world_map_hi = None
-    wrist_world_map_hi = None
-    # Reuse one raw observation snapshot for state and per-step artifacts.
+def dump_state(
+    primitives: LiberoPrimitives,
+    env_state: EnvState,
+    log: dict | None = None,
+) -> StepRecord:
+    """Save one Libero observation through its owned state record."""
     raw = primitives.env.raw_obs()
-    # Expose robot proprioception and object names, but never privileged
-    # object coordinates; the agent must localize through visual artifacts.
     state = {
         "robot0_eef_pos": [float(x) for x in raw["robot0_eef_pos"]],
         "robot0_eef_quat": [float(x) for x in raw["robot0_eef_quat"]],
@@ -928,45 +1089,74 @@ def dump_state(primitives: LiberoPrimitives, output_dir: str, step_idx: int,
             if k.endswith("_pos") and "robot0" not in k and "to_robot" not in k
         ),
     }
-    imageio.imwrite(
-        artifact_path(output_dir, "policy_image", step=step_idx, camera="agentview", resolution="low"),
+    log = log or {}
+    with env_state.record_step(
+        state=state,
+        terminated=primitives.env.terminated,
+        truncated=primitives.env.truncated,
+        command=log.get("command"),
+        result=log.get("result"),
+        elapsed_s=log.get("elapsed_s"),
+        extras={
+            "task_language": primitives.env.get_task_language(),
+        },
+    ) as step_idx:
+        _save_observation_artifacts(primitives, env_state, step_idx, raw)
+    return env_state.get(step_idx)
+
+
+def _save_observation_artifacts(
+    primitives: LiberoPrimitives,
+    env_state: EnvState,
+    step_idx: int,
+    raw: dict[str, Any],
+) -> None:
+    env_state.save(
+        "agentview_policy.png",
         primitives._last_obs["main_images"],
+        step=step_idx,
     )
 
     # --- camera calibration (static for agentview): fetch metadata as needed ---
-    agentview_meta = primitives.env.get_camera_meta(
-        camera_name="agentview",
-        height=256,
-        width=256,
-    ) or {}
-    camera_meta_path = artifact_path(output_dir, "metadata", camera="agentview", resolution="low")
-    if agentview_meta and not camera_meta_path.exists():
+    agentview_meta = (
+        primitives.env.get_camera_meta(
+            camera_name="agentview",
+            height=256,
+            width=256,
+        )
+        or {}
+    )
+    if agentview_meta:
         cam_meta_out = dict(agentview_meta)
         cam_meta_out["projection"] = (
-            "Prefer the back_project(row, col, step=NN) MCP tool; it "
-            "uses the 1024x1024 high-resolution world map by default. "
-            "Pass resolution='low' only when row/col came from the "
-            "256x256 calibration-frame image."
+            "Select pixels on the calibrated agentview image. Use back_project "
+            "for the same step and pixel grid to read their world coordinates."
         )
         cam_meta_out["note"] = (
-            "depth_NN.npy is in this camera frame (vertical-flipped raw "
-            "buffer). image_NN.png is rotated 180deg (Pi0 convention) and "
-            "is NOT in the same frame as depth/K."
+            "The agentview_depth.npz observation is aligned with agentview.png. "
+            "agentview_policy.png uses the Pi0 orientation and must not supply "
+            "pixels for back-projection."
         )
-        with open(camera_meta_path, "w") as f:
-            json.dump(cam_meta_out, f, indent=2)
+        env_state.save(
+            "agentview_metadata.json",
+            cam_meta_out,
+            step=step_idx,
+        )
 
     # --- per-step RGB in the depth/K frame (vertical-flip of the raw buffer) ---
-    # The agent picks object pixels HERE (same frame as depth_NN.npy + K), so
-    # pixel -> depth -> back-project is direct. (image_NN.png is the 180°-rotated
-    # Pi0-convention frame and must NOT be used for back-projection.)
+    # Agentview pixels align with the matching depth and calibration. The policy
+    # image uses Pi0 orientation and must not supply back-projection pixels.
     try:
         ci = raw.get("agentview_image")
         if ci is not None:
             ci = np.asarray(ci)
             if ci.dtype != np.uint8:
                 ci = ci.astype(np.uint8)
-            imageio.imwrite(artifact_path(output_dir, "image", step=step_idx, camera="agentview", resolution="low"), ci[::-1])
+            env_state.save(
+                "agentview.png",
+                ci[::-1],
+                step=step_idx,
+            )
     except Exception as e:
         logger.warning("image_cam dump failed: %s", e)
 
@@ -979,21 +1169,19 @@ def dump_state(primitives: LiberoPrimitives, output_dir: str, step_idx: int,
             # depth map in this frame. VERIFIED 5/5: projecting each GT object
             # world pos via M lands on a pixel whose depth_flip[row,col] matches
             # the object's surface depth (plate Δ6mm, cookies Δ14mm). So
-            # pixel(row,col) in depth_NN.npy back-projects correctly with
-            # camera_meta.json (NOT the same frame as the 180°-rotated
-            # image_NN.png — see camera_meta note).
+            # Pixels in agentview.png align with agentview_depth.npz and the
+            # per-step agentview metadata saved with the record artifacts.
             d = _metric_depth(d, agentview_meta)[::-1]
-            np.save(
-                artifact_path(output_dir, "depth", step=step_idx, camera="agentview", resolution="low"),
+            env_state.save(
+                "agentview_depth.npz",
                 d.astype(np.float32),
+                step=step_idx,
             )
             world = _world_from_depth(d, agentview_meta).astype(np.float32)
-            np.save(
-                artifact_path(output_dir, "world", step=step_idx, camera="agentview", resolution="low"),
+            env_state.save(
+                "agentview_world.npz",
                 world,
-            )
-            agent_world_map = _artifact_relative_path(
-                step_idx, "agentview", "low", "world"
+                step=step_idx,
             )
     except Exception as e:
         logger.warning("depth dump failed: %s", e)
@@ -1007,7 +1195,11 @@ def dump_state(primitives: LiberoPrimitives, output_dir: str, step_idx: int,
             wimg = np.asarray(wimg)
             if wimg.dtype != np.uint8:
                 wimg = wimg.astype(np.uint8)
-            imageio.imwrite(artifact_path(output_dir, "image", step=step_idx, camera="wrist", resolution="low"), wimg[::-1])
+            env_state.save(
+                "wrist.png",
+                wimg[::-1],
+                step=step_idx,
+            )
     except Exception as e:
         logger.warning("wrist image dump failed: %s", e)
 
@@ -1027,31 +1219,30 @@ def dump_state(primitives: LiberoPrimitives, output_dir: str, step_idx: int,
                 logger.warning("wrist camera meta missing; skipping wrist depth/world")
             else:
                 wdpt_metric = _metric_depth(wdpt_arr, wmeta)[::-1]
-                np.save(
-                    artifact_path(output_dir, "depth", step=step_idx, camera="wrist", resolution="low"),
+                env_state.save(
+                    "wrist_depth.npz",
                     wdpt_metric.astype(np.float32),
+                    step=step_idx,
                 )
                 world_w = _world_from_depth(wdpt_metric, wmeta).astype(np.float32)
-                np.save(
-                    artifact_path(output_dir, "world", step=step_idx, camera="wrist", resolution="low"),
+                env_state.save(
+                    "wrist_world.npz",
                     world_w,
-                )
-                wrist_world_map = _artifact_relative_path(
-                    step_idx, "wrist", "low", "world"
+                    step=step_idx,
                 )
 
                 wmeta_out = dict(wmeta)
                 wmeta_out["note"] = (
                     "MOVING camera: extrinsic_cam2world is for THIS step "
-                    "only. world_wrist_NN.npy[row,col] gives world "
-                    "(x,y,z) for that pixel, in the SAME world frame as "
-                    "agentview world_NN.npy."
+                    "only. The matching wrist world-map observation gives world "
+                    "(x,y,z) for that pixel in the same world frame as the "
+                    "agentview world-map artifact."
                 )
-                with open(
-                    artifact_path(output_dir, "metadata", step=step_idx, camera="wrist", resolution="low"),
-                    "w",
-                ) as f:
-                    json.dump(wmeta_out, f, indent=2)
+                env_state.save(
+                    "wrist_metadata.json",
+                    wmeta_out,
+                    step=step_idx,
+                )
     except Exception as e:
         logger.warning("wrist depth/world dump failed: %s", e)
 
@@ -1065,20 +1256,19 @@ def dump_state(primitives: LiberoPrimitives, output_dir: str, step_idx: int,
         meta_hi = primitives.env.get_camera_meta("agentview", 1024, 1024)
         if meta_hi is None:
             raise RuntimeError("agentview camera metadata missing")
-        imageio.imwrite(
-            artifact_path(output_dir, "image", step=step_idx, camera="agentview", resolution="high"),
+        env_state.save(
+            "agentview_high.png",
             np.asarray(rgb_hi)[::-1],
+            step=step_idx,
         )
         world_hi = _world_from_depth(
             _metric_depth(depth_hi, meta_hi)[::-1],
             meta_hi,
         ).astype(np.float16)
-        np.save(
-            artifact_path(output_dir, "world", step=step_idx, camera="agentview", resolution="high"),
+        env_state.save(
+            "agentview_world_high.npz",
             world_hi,
-        )
-        agent_world_map_hi = _artifact_relative_path(
-            step_idx, "agentview", "high", "world"
+            step=step_idx,
         )
     except Exception as e:
         logger.warning("agentview high-res dump failed: %s", e)
@@ -1090,575 +1280,106 @@ def dump_state(primitives: LiberoPrimitives, output_dir: str, step_idx: int,
             width=1024,
             depth=True,
         )
-        meta_wrist_hi = primitives.env.get_camera_meta(
-            "robot0_eye_in_hand", 1024, 1024
-        )
+        meta_wrist_hi = primitives.env.get_camera_meta("robot0_eye_in_hand", 1024, 1024)
         if meta_wrist_hi is None:
             raise RuntimeError("robot0_eye_in_hand camera metadata missing")
-        imageio.imwrite(
-            artifact_path(output_dir, "image", step=step_idx, camera="wrist", resolution="high"),
+        env_state.save(
+            "wrist_high.png",
             np.asarray(rgb_wrist_hi)[::-1],
+            step=step_idx,
         )
         world_wrist_hi = _world_from_depth(
             _metric_depth(depth_wrist_hi, meta_wrist_hi)[::-1],
             meta_wrist_hi,
         ).astype(np.float16)
-        np.save(
-            artifact_path(output_dir, "world", step=step_idx, camera="wrist", resolution="high"),
+        env_state.save(
+            "wrist_world_high.npz",
             world_wrist_hi,
-        )
-        wrist_world_map_hi = _artifact_relative_path(
-            step_idx, "wrist", "high", "world"
+            step=step_idx,
         )
     except Exception as e:
         logger.warning("wrist high-res dump failed: %s", e)
-
-    for old_step in range(max(0, int(step_idx) - 4)):
-        for path in (
-            artifact_path(output_dir, "image", step=old_step, camera="agentview", resolution="high"),
-            artifact_path(output_dir, "world", step=old_step, camera="agentview", resolution="high"),
-            artifact_path(output_dir, "image", step=old_step, camera="wrist", resolution="high"),
-            artifact_path(output_dir, "world", step=old_step, camera="wrist", resolution="high"),
-        ):
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
-
-    blob = {
-        "step_idx": step_idx,
-        "libero_terminated": primitives.env.episode_terminated,
-        "episode_truncated": primitives.env.episode_truncated,
-        "task_language": primitives.env.get_task_language(),
-        "state": state,
-        "world_map": agent_world_map,
-        "wrist_world_map": wrist_world_map,
-        "world_map_hi": agent_world_map_hi,
-        "wrist_world_map_hi": wrist_world_map_hi,
-    }
-    # Merge the execution log (command + result + elapsed_s) into the
-    # state blob so a single entry captures everything for the step.
-    if log is not None:
-        blob["command"] = log.get("command")
-        blob["result"] = log.get("result")
-        blob["elapsed_s"] = log.get("elapsed_s")
-    _append_state(output_dir, blob)
-    return blob
 
 
 # ---------------------------------------------------------------------------
 # Tool schema declarations (Anthropic-shaped canonical schema)
 # ---------------------------------------------------------------------------
 
-PRIMITIVE_TOOL_NAMES: tuple[str, ...] = (
-    "move_to",
-    "pi0_pick",
-    "pi0_doubled",
-    "release",
-    "set_gripper",
-    "rotate_wrist",
-    "rotate_pitch",
-    "move_pose",
-)
 
-TOOLS_SPEC = [
-    {
-        "name": "view_driver_state",
-        "description": (
-            "Read step NN from `states.json` + the matching "
-            "state images in {{output_dir}}. If step is "
-            "null, returns the latest entry. Each entry contains the robot "
-            "state, libero_terminated flag, command log, and result. Returns "
-            "available PNG paths in this stable "
-            "order: 1) `images/image_NN.png` (Pi0-frame agentview), "
-            "2) `images_cam/image_cam_NN.png` (calibration-frame agentview), "
-            "3) `images_wrist/image_wrist_NN.png` (calibration-frame wrist). "
-            "High-resolution calibration-frame images are returned as file "
-            "paths, not embedded as image bytes. "
-            "Use the calibration-frame images for pixel back-projection; JSON "
-            "state alone is not enough. Use agentview for global tabletop "
-            "layout and object locations; use wrist for close-range details "
-            "near the gripper, occlusions, and container/cabinet interiors."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "step": {
-                    "type": ["integer", "null"],
-                    "description": "Step number; 0 = initial. Null = latest.",
-                },
-            },
-        },
-    },
-    {
-        "name": "move_to",
-        "description": (
-            "Scripted EEF servo to a world-frame XYZ target via the OSC "
-            "controller. Holds orientation (use rotate_wrist / rotate_pitch "
-            "/ move_pose to reorient). gripper: -1 = open, +1 = close. NEVER "
-            "command a single move_to with |Δxy| > 0.30 — OSC flips IK and "
-            "the run corrupts; split long traversal into 2-3 mid waypoints "
-            "at carry z."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "xyz": {
-                    "type": "array",
-                    "description": "World-frame target [x, y, z] in meters",
-                    "items": {"type": "number"},
-                    "minItems": 3,
-                    "maxItems": 3,
-                },
-                "gripper": {
-                    "type": "number",
-                    "description": "Gripper command: -1 open, +1 close (default -1)",
-                },
-                "tol": {"type": "number", "description": "Position tolerance, m (default 0.012)"},
-                "step_clip": {"type": "number", "description": "Per-step Δxyz cap before action_scale, m (default 0.025)"},
-                "max_steps": {"type": "integer", "description": "Step budget (default 80)"},
-                "action_scale": {"type": "number", "description": "OSC action scale (default 0.05)"},
-                "target_yaw": {
-                    "type": ["number", "null"],
-                    "description": "Optional world-frame yaw target in radians",
-                },
-                "yaw_step_clip": {"type": "number", "description": "Per-step yaw clip, rad (default 0.10)"},
-            },
-            "required": ["xyz"],
-        },
-    },
-    {
-        "name": "pi0_pick",
-        "description": (
-            "Pi0.5 closed-loop pick. Use it for the grasp; YOU then do "
-            "every move_to and release. Use modest max_chunks and verify "
-            "the grasp from EEF lift, gripper closure, and available images."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "Pi0 prompt (e.g. 'pick up the akita black bowl').",
-                },
-                "max_chunks": {"type": "integer", "description": "Action-chunk budget (default 24)"},
-                "lift_thresh": {"type": "number", "description": "EEF post-descent ascent threshold for success, m (default 0.05)"},
-                "gripper_closed_thresh": {"type": "number", "description": "Finger-separation closed threshold (default 0.06)"},
-            },
-            "required": ["prompt"],
-        },
-    },
-    {
-        "name": "pi0_doubled",
-        "description": (
-            "Pi0.5 closed-loop contact skill for non-pick interactions "
-            "(e.g. stove/knob/button/short push). Returned success/task_success "
-            "only mirrors official libero_terminated; for intermediate contact "
-            "skills, success=false does not necessarily mean the contact "
-            "interaction failed. Inspect image/state evidence. Do not use it "
-            "as a general pick/place shortcut."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "Contact-skill prompt, e.g. 'turn on the stove'.",
-                },
-                "max_chunks": {"type": "integer", "description": "Action-chunk budget (default 20)"},
-            },
-            "required": ["prompt"],
-        },
-    },
-    {
-        "name": "release",
-        "description": (
-            "Open the gripper for up to max_steps env steps while holding "
-            "EEF in place. Triggers libero termination if the matching "
-            "On/In predicate is met."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "max_steps": {"type": "integer", "description": "Step budget (default 20)"},
-            },
-        },
-    },
-    {
-        "name": "set_gripper",
-        "description": (
-            "Hold the current EEF pose and drive the gripper command for "
-            "`steps` env steps. Use to firm up a grip mid-carry."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "gripper": {
-                    "type": "number",
-                    "description": "Gripper command: -1 open, +1 close (default -1)",
-                },
-                "steps": {"type": "integer", "description": "Number of env steps (default 5)"},
-            },
-        },
-    },
-    {
-        "name": "rotate_wrist",
-        "description": (
-            "Rotate the wrist around the world Z-axis. Provide either "
-            "target_yaw (absolute) or delta_yaw (relative). Holds xyz fixed."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "target_yaw": {"type": ["number", "null"], "description": "Absolute world-frame yaw target, rad"},
-                "delta_yaw": {"type": ["number", "null"], "description": "Relative yaw delta, rad"},
-                "gripper": {"type": "number", "description": "Gripper command held during rotation (default +1)"},
-                "max_steps": {"type": "integer", "description": "Step budget (default 40)"},
-                "tol": {"type": "number", "description": "Yaw tolerance, rad (default 0.02)"},
-                "step_clip": {"type": "number", "description": "Per-step yaw clip, rad (default 0.10)"},
-            },
-        },
-    },
-    {
-        "name": "rotate_pitch",
-        "description": (
-            "Tilt the gripper around the world X-axis. Provide either "
-            "target_pitch (absolute) or delta_pitch (relative). Holds xyz "
-            "and yaw fixed. Use before threading the gripper into a narrow "
-            "opening whose front face normal is along world ±y (e.g. "
-            "microwave cavity)."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "target_pitch": {"type": ["number", "null"], "description": "Absolute world-frame pitch target, rad"},
-                "delta_pitch": {"type": ["number", "null"], "description": "Relative pitch delta, rad"},
-                "gripper": {"type": "number", "description": "Gripper command held during rotation (default +1)"},
-                "max_steps": {"type": "integer", "description": "Step budget (default 40)"},
-                "tol": {"type": "number", "description": "Pitch tolerance, rad (default 0.02)"},
-                "step_clip": {"type": "number", "description": "Per-step pitch clip, rad (default 0.10)"},
-            },
-        },
-    },
-    {
-        "name": "move_pose",
-        "description": (
-            "Servo position AND orientation (pitch + yaw) SIMULTANEOUSLY. "
-            "Unlike move_to (holds orientation) + rotate_pitch (holds xyz), "
-            "this co-varies xyz and wrist tilt every env.step. Use to thread "
-            "cabinet-front / low-shelf poses where a decoupled position "
-            "servo drives the wrist into an IK singularity and stalls."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "xyz": {
-                    "type": "array",
-                    "description": "World-frame target [x, y, z] in meters",
-                    "items": {"type": "number"},
-                    "minItems": 3,
-                    "maxItems": 3,
-                },
-                "target_pitch": {"type": ["number", "null"], "description": "Absolute pitch target, rad"},
-                "target_yaw": {"type": ["number", "null"], "description": "Absolute yaw target, rad"},
-                "gripper": {"type": "number", "description": "Gripper command held during the move (default -1)"},
-                "step_clip": {"type": "number", "description": "Per-step Δxyz cap, m (default 0.02)"},
-                "pitch_step": {"type": "number", "description": "Per-step pitch clip, rad (default 0.08)"},
-                "yaw_step": {"type": "number", "description": "Per-step yaw clip, rad (default 0.08)"},
-                "tol": {"type": "number", "description": "Position tolerance, m (default 0.012)"},
-                "ori_tol": {"type": "number", "description": "Orientation tolerance, rad (default 0.05)"},
-                "action_scale": {"type": "number", "description": "OSC action scale (default 0.05)"},
-                "max_steps": {"type": "integer", "description": "Step budget (default 150)"},
-            },
-            "required": ["xyz"],
-        },
-    },
-    {
-        "name": "view_camera_meta",
-        "description": (
-            "Read camera calibration metadata from the output dir. "
-            "camera='agentview' reads static camera_meta.json. "
-            "camera='wrist' reads the per-step wrist metadata."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "camera": {
-                    "type": "string",
-                    "enum": ["agentview", "wrist"],
-                    "description": "Camera metadata to read (default agentview).",
-                },
-                "step": {
-                    "type": ["integer", "null"],
-                    "description": "Wrist metadata step to use (default latest).",
-                },
-            },
-        },
-    },
-    {
-        "name": "segment",
-        "description": (
-            "SAM3 visual segmentation over an existing run artifact. It never "
-            "renders a new camera view. Provide exactly one text prompt or "
-            "single positive point. A successful top-ranked mask is projected "
-            "through the matching world map to produce world_xyz."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "Object/text prompt to segment.",
-                },
-                "camera": {
-                    "type": "string",
-                    "enum": ["agentview", "wrist"],
-                    "description": "Artifact camera to use (default agentview).",
-                },
-                "step": {
-                    "type": ["integer", "null"],
-                    "description": "Step NN to segment; null = latest.",
-                },
-                "point": {
-                    "type": ["array", "null"],
-                    "description": (
-                        "Optional single positive point as [row, col]. "
-                        "Mutually exclusive with prompt."
-                    ),
-                    "items": {"type": "integer"},
-                    "minItems": 2,
-                    "maxItems": 2,
-                },
-                "min_score": {
-                    "type": "number",
-                    "description": "Minimum accepted mask score (default 0.2).",
-                },
-            },
-        },
-    },
-    {
-        "name": "back_project",
-        "description": (
-            "Back-project a pixel (row, col) to a world XYZ point using the "
-            "selected camera's precomputed world map. Row 0 = top of image, "
-            "col 0 = left. Returns world_xyz in meters.\n\n"
-            "USE THIS to find where an object is in the world — look at "
-            "the high-resolution paths returned by view_driver_state "
-            "to pick a pixel on the target object, then call back_project. "
-            "The default resolution is high (1024x1024). Pass "
-            "resolution='low' only for pixels from the embedded/standard "
-            "256 image. The pixel coordinates must come "
-            "from the same camera and resolution requested here. Use "
-            "camera='agentview' for global tabletop layout and object "
-            "locations; use camera='wrist' for close-range details near the "
-            "gripper, occlusions, and container/cabinet interiors. "
-            "Sample several pixels on the object and median their xy for "
-            "robustness.\n\n"
-            "REGION MODE: pass row_range=[r0,r1] and col_range=[c0,c1] instead "
-            "of row/col to get the midpoint of world xy over that pixel window, "
-            "with an optional world-z band (z_min, z_max). Use it for the "
-            "center of a container cavity or flat region, where a single-pixel "
-            "or mask-median estimate is biased toward an edge/rim."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "row": {
-                    "type": ["integer", "null"],
-                    "description": "Pixel row (0=top) in the selected resolution image.",
-                },
-                "col": {
-                    "type": ["integer", "null"],
-                    "description": "Pixel column (0=left) in the selected resolution image.",
-                },
-                "step": {
-                    "type": ["integer", "null"],
-                    "description": "Depth/world-map step to use (default latest). 0 for initial.",
-                },
-                "camera": {
-                    "type": "string",
-                    "enum": ["agentview", "wrist"],
-                    "description": "Camera to back-project from (default agentview).",
-                },
-                "resolution": {
-                    "type": "string",
-                    "enum": ["high", "low"],
-                    "description": (
-                        "Coordinate system for row/col (default high). "
-                        "Use low only when row/col came from the "
-                        "embedded/standard 256 image."
-                    ),
-                },
-                "row_range": {
-                    "type": ["array", "null"],
-                    "items": {"type": "integer"},
-                    "description": "Region mode: [r0, r1] pixel row window. Requires col_range.",
-                },
-                "col_range": {
-                    "type": ["array", "null"],
-                    "items": {"type": "integer"},
-                    "description": "Region mode: [c0, c1] pixel col window. Requires row_range.",
-                },
-                "z_min": {
-                    "type": ["number", "null"],
-                    "description": "Region mode: keep only pixels with world z >= z_min.",
-                },
-                "z_max": {
-                    "type": ["number", "null"],
-                    "description": "Region mode: keep only pixels with world z <= z_max.",
-                },
-            },
-        },
-    },
-]
+@tool(readonly=True, exclude=("state", "include_images"))
+def view_env_state(
+    step: Annotated[int, Field(json_schema_extra={"default": -1})] = -1,
+    *,
+    state: EnvState,
+    include_images: bool = True,
+) -> ToolResult:
+    """Read one recorded state and its observation artifacts. Step -1 selects the latest entry. Embeds policy, agentview, and wrist images when available. Use the calibration-frame images for pixel back-projection; JSON state alone is not enough. Use agentview for global tabletop layout and object locations; use wrist for close-range details near the gripper, occlusions, and container/cabinet interiors.
 
-
-# ---------------------------------------------------------------------------
-# State trace readers
-# ---------------------------------------------------------------------------
-
-
-def _load_states() -> list:
-    """Return the parsed state trace from the local output dir."""
-    path = artifact_path(get_output_dir(), "states")
-    if not path.exists():
-        return []
-    with open(path) as f:
-        return json.load(f)
-
-
-def _latest_step() -> int | None:
-    states = _load_states()
-    if not states:
-        return None
-    return states[-1]["step_idx"]
-
-
-def _load_step(nn: int) -> dict:
-    """Look up the state blob for step ``nn`` from states.json."""
-    for entry in _load_states():
-        if entry.get("step_idx") == nn:
-            return entry
-    raise FileNotFoundError(f"step {nn} not present in states.json")
-
-
-def _load_image_path(nn: int, kind: str) -> str | None:
-    """Return the path to a dumped state image. None if not present."""
-    out_dir = get_output_dir()
-    if kind == "agent":
-        path = artifact_path(out_dir, "policy_image", step=nn, camera="agentview", resolution="low")
-    elif kind == "camera":
-        path = artifact_path(out_dir, "image", step=nn, camera="agentview", resolution="low")
-    elif kind == "wrist":
-        path = artifact_path(out_dir, "image", step=nn, camera="wrist", resolution="low")
-    else:
-        raise ValueError(f"unknown image kind: {kind}")
-    if not path.exists():
-        return None
-    return str(path)
-
-
-def _load_camera_meta(camera: str = "agentview", nn: int | None = None) -> dict:
-    out_dir = get_output_dir()
-    if camera == "agentview":
-        path = artifact_path(out_dir, "metadata", camera="agentview", resolution="low")
-    elif camera == "wrist" and nn is not None:
-        path = artifact_path(out_dir, "metadata", step=nn, camera="wrist", resolution="low")
-    else:
-        raise ValueError("camera must be 'agentview' or 'wrist' with nn")
-    if not path.exists():
-        raise FileNotFoundError(f"{path.name} not found in {out_dir}")
-    with open(path) as f:
-        return json.load(f)
-
-
-def _load_depth(camera: str, nn: int) -> np.ndarray:
-    out_dir = get_output_dir()
-    if camera not in ("agentview", "wrist"):
-        raise ValueError("camera must be 'agentview' or 'wrist'")
-    path = artifact_path(out_dir, "depth", step=nn, camera=camera, resolution="low")
-    if not path.exists():
-        raise FileNotFoundError(f"{path.name} not found in {out_dir}")
-    depth = np.load(path)
-    if depth.ndim == 3:
-        depth = depth[..., 0]
-    return depth
-
-
-def view_driver_state(step: int | None = None) -> dict:
-    latest = _latest_step()
-    if latest is None:
-        return {"error": "no state entries; env not ready"}
-    nn = latest if step is None else int(step)
+    Args:
+        step: Step number; 0 = initial, -1 = latest.
+    """
+    images: list[bytes] = []
     try:
-        data = _load_step(nn)
-    except Exception as e:
-        return {"error": f"step {nn} not present in state trace: {e}"}
+        record = state.get(step)
+    except Exception as exc:
+        return ToolResult(data={"error": f"state step not available: {exc}"})
 
-    out: dict = {"step": nn}
-    out["task_language"] = data.get("task_language")
-    out["state"] = data["state"]
-    out["libero_terminated"] = data.get("libero_terminated")
-    out["episode_truncated"] = data.get("episode_truncated")
-    out["world_map"] = data.get("world_map")
-    out["wrist_world_map"] = data.get("wrist_world_map")
-    out["world_map_hi"] = data.get("world_map_hi")
-    out["wrist_world_map_hi"] = data.get("wrist_world_map_hi")
-    out["log"] = {
-        "command": data.get("command"),
-        "result": data.get("result"),
-        "elapsed_s": data.get("elapsed_s"),
+    nn = record.step_idx
+    extras = record.extras
+    out: dict = {
+        "step": nn,
+        "terminated": record.terminated,
+        "truncated": record.truncated,
+        "state": record.state,
+        "artifacts": sorted(record.artifacts),
     }
-    for field, kind in (
-        ("image_path", "agent"),
-        ("image_cam_path", "camera"),
-        ("image_wrist_path", "wrist"),
+    out["task_language"] = extras.get("task_language")
+    out["log"] = {
+        "command": record.command,
+        "result": record.result,
+        "elapsed_s": record.elapsed_s,
+    }
+    if not include_images:
+        return ToolResult(data=out)
+    for names in (
+        ("agentview_policy.png",),
+        ("agentview_high.png", "agentview.png"),
+        ("wrist_high.png", "wrist.png"),
     ):
-        image_path = _load_image_path(nn, kind)
-        if image_path:
-            out[field] = image_path
-    for field, camera in (
-        ("image_cam_hi_path", "agentview"),
-        ("image_wrist_hi_path", "wrist"),
-    ):
-        image_path = artifact_path(get_output_dir(), "image", step=nn, camera=camera, resolution="high")
-        if image_path.exists():
-            out[field] = str(image_path)
-    return out
+        name = next((name for name in names if name in record.artifacts), None)
+        if name:
+            try:
+                images.append(state.load_bytes(name, step=nn))
+            except FileNotFoundError:
+                pass
+    return ToolResult(data=out, images=images)
 
 
-def _select_segment_artifacts(nn: int, camera: str):
-    out_dir = get_output_dir()
+def _select_segment_artifacts(
+    state: EnvState,
+    record: StepRecord,
+    camera: str,
+) -> tuple[str | None, str | None, list[tuple[str | None, str | None]]]:
     if camera not in ("agentview", "wrist"):
         raise ValueError(f"unknown segment camera: {camera}")
     pairs = [
-        (
-            artifact_path(out_dir, "image", step=nn, camera=camera, resolution=resolution),
-            artifact_path(out_dir, "world", step=nn, camera=camera, resolution=resolution),
-        )
-        for resolution in ("high", "low")
+        (f"{camera}_high.png", f"{camera}_world_high.npz"),
+        (f"{camera}.png", f"{camera}_world.npz"),
     ]
-
-    for image_path, world_path in pairs:
-        if image_path.exists() and world_path.exists():
-            return image_path, world_path, pairs
+    for image_name, world_name in pairs:
+        if (
+            image_name in record.artifacts
+            and world_name in record.artifacts
+            and state.exists(image_name, step=record.step_idx)
+            and state.exists(world_name, step=record.step_idx)
+        ):
+            return image_name, world_name, pairs
     return None, None, pairs
 
 
-def _next_segment_artifact_paths(out_dir: Path, nn: int):
-    segments_dir = artifact_path(out_dir, "segments")
-    segments_dir.mkdir(parents=True, exist_ok=True)
-    idx = 0
-    while True:
-        segment_path = segments_dir / f"segment_{nn:02d}_{idx:02d}.json"
-        overlay_path = segments_dir / f"segment_overlay_{nn:02d}_{idx:02d}.png"
-        if not segment_path.exists() and not overlay_path.exists():
-            return segment_path, overlay_path, idx
-        idx += 1
-
-
-def _mask_to_world(mask: np.ndarray, world_map: np.ndarray,
-                   min_valid: int = 10) -> dict:
+def _mask_to_world(
+    mask: np.ndarray, world_map: np.ndarray, min_valid: int = 10
+) -> dict:
     if world_map.ndim != 3 or world_map.shape[2] < 3:
         return {
             "world_xyz": None,
@@ -1697,10 +1418,12 @@ def _mask_to_world(mask: np.ndarray, world_map: np.ndarray,
         "mask_resized_to_world_shape": False,
     }
     if pts.shape[0] < min_valid:
-        result.update({
-            "world_xyz": None,
-            "world_error": f"too few valid depth pixels ({int(pts.shape[0])})",
-        })
+        result.update(
+            {
+                "world_xyz": None,
+                "world_error": f"too few valid depth pixels ({int(pts.shape[0])})",
+            }
+        )
         return result
 
     result["world_xyz"] = [
@@ -1711,131 +1434,167 @@ def _mask_to_world(mask: np.ndarray, world_map: np.ndarray,
     return result
 
 
-def _write_segment_overlay(image_path: Path, mask: np.ndarray,
-                           overlay_path: Path) -> bool:
-    try:
-        image = imageio.imread(image_path)
-        if image.ndim != 3 or image.shape[:2] != mask.shape:
-            return False
-        overlay = image.copy()
-        red = np.zeros_like(overlay)
-        red[..., 0] = 255
-        overlay[mask] = (
-            0.55 * overlay[mask].astype(np.float32)
-            + 0.45 * red[mask].astype(np.float32)
-        ).astype(np.uint8)
-        imageio.imwrite(overlay_path, overlay)
-        return overlay_path.exists()
-    except Exception:
-        return False
+def _make_segment_overlay(
+    image: np.ndarray,
+    mask: np.ndarray,
+) -> np.ndarray | None:
+    if image.ndim != 3 or image.shape[:2] != mask.shape:
+        return None
+    overlay = image.copy()
+    red = np.zeros_like(overlay)
+    red[..., 0] = 255
+    overlay[mask] = (
+        0.55 * overlay[mask].astype(np.float32) + 0.45 * red[mask].astype(np.float32)
+    ).astype(np.uint8)
+    return overlay
 
 
-def view_camera_meta(camera: str = "agentview", step: int | None = None) -> dict:
-    """Read camera calibration metadata for localization."""
+@tool(readonly=True, exclude=("state",))
+def view_camera_meta(
+    camera: Literal["agentview", "wrist"] = "agentview",
+    step: Annotated[int, Field(json_schema_extra={"default": -1})] = -1,
+    *,
+    state: EnvState,
+) -> ToolResult:
+    """Read per-step camera calibration metadata from recorded artifacts.
+
+    Args:
+        camera: Camera metadata to read (default agentview).
+        step: Metadata step to use; -1 = latest.
+    """
     if camera not in ("agentview", "wrist"):
-        return {"error": f"bad camera '{camera}' (use 'agentview' or 'wrist')"}
-
-    nn = None
-    if camera == "wrist":
-        nn = _latest_step() if step is None else int(step)
-        if nn is None:
-            return {"error": "no wrist metadata available"}
+        return ToolResult(
+            data={"error": f"bad camera '{camera}' (use 'agentview' or 'wrist')"}
+        )
 
     try:
-        meta = _load_camera_meta(camera, nn)
+        record = state.get(step)
+        metadata_name = f"{camera}_metadata.json"
+        if metadata_name not in record.artifacts:
+            raise FileNotFoundError(metadata_name)
+        meta = state.load(metadata_name, step=record.step_idx)
     except Exception as e:
-        return {"error": f"{camera} camera metadata not found: {e}"}
+        return ToolResult(data={"error": f"{camera} camera metadata not found: {e}"})
 
     if camera == "agentview":
-        return {"camera": "agentview", "camera_meta": meta}
-    return {"camera": "wrist", "step": nn, "camera_meta": meta}
+        return ToolResult(data={"camera": "agentview", "camera_meta": meta})
+    return ToolResult(
+        data={"camera": "wrist", "step": record.step_idx, "camera_meta": meta}
+    )
 
 
+@tool(readonly=True, exclude=("state",))
 def back_project(
     row: int | None = None,
     col: int | None = None,
-    step: int | None = None,
-    camera: str = "agentview",
-    resolution: str = "high",
-    row_range: list | None = None,
-    col_range: list | None = None,
+    step: Annotated[int, Field(json_schema_extra={"default": -1})] = -1,
+    camera: Literal["agentview", "wrist"] = "agentview",
+    resolution: Literal["high", "low"] = "high",
+    row_range: list[int] | None = None,
+    col_range: list[int] | None = None,
     z_min: float | None = None,
     z_max: float | None = None,
-) -> dict:
-    """Look up a pixel's world XYZ in the precomputed world map."""
+    *,
+    state: EnvState,
+) -> ToolResult:
+    """Back-project a pixel (row, col) to a world XYZ point using the selected camera's precomputed world map. Row 0 = top of image, col 0 = left. Returns world_xyz in meters.
+
+    USE THIS to find where an object is in the world — look at the embedded high-resolution image returned by view_env_state to pick a pixel on the target object, then call back_project. The default resolution is high (1024x1024). Pass resolution='low' only for pixels from the embedded/standard 256 image. The pixel coordinates must come from the same camera and resolution requested here. Use camera='agentview' for global tabletop layout and object locations; use camera='wrist' for close-range details near the gripper, occlusions, and container/cabinet interiors. Sample several pixels on the object and median their xy for robustness.
+
+    REGION MODE: pass row_range=[r0,r1] and col_range=[c0,c1] instead of row/col to get the midpoint of world xy over that pixel window, with an optional world-z band (z_min, z_max). Use it for the center of a container cavity or flat region, where a single-pixel or mask-median estimate is biased toward an edge/rim.
+
+    Args:
+        row: Pixel row (0=top) in the selected resolution image.
+        col: Pixel column (0=left) in the selected resolution image.
+        step: Depth/world-map step; 0 = initial, -1 = latest.
+        camera: Camera to back-project from (default agentview).
+        resolution: Coordinate system for row/col (default high). Use low only when row/col came from the embedded/standard 256 image.
+        row_range: Region mode: [r0, r1] pixel row window. Requires col_range.
+        col_range: Region mode: [c0, c1] pixel col window. Requires row_range.
+        z_min: Region mode: keep only pixels with world z >= z_min.
+        z_max: Region mode: keep only pixels with world z <= z_max.
+    """
     if camera not in ("agentview", "wrist"):
-        return {"error": f"bad camera '{camera}' (use 'agentview' or 'wrist')"}
+        return ToolResult(
+            data={"error": f"bad camera '{camera}' (use 'agentview' or 'wrist')"}
+        )
     if resolution not in ("high", "low"):
-        return {"error": f"bad resolution '{resolution}' (use 'high' or 'low')"}
+        return ToolResult(
+            data={"error": f"bad resolution '{resolution}' (use 'high' or 'low')"}
+        )
 
     region_mode = row_range is not None or col_range is not None
     if not region_mode and (row is None or col is None):
-        return {
-            "error": (
-                "provide either (row, col) for a single pixel, or "
-                "row_range=[r0,r1] and col_range=[c0,c1] for a region center"
-            )
-        }
-
-    latest = _latest_step()
-    nn = latest if step is None else int(step)
-    if nn is None:
-        return {"error": "no depth/world-map files available"}
+        return ToolResult(
+            data={
+                "error": (
+                    "provide either (row, col) for a single pixel, or "
+                    "row_range=[r0,r1] and col_range=[c0,c1] for a region center"
+                )
+            }
+        )
 
     try:
-        data = _load_step(nn)
+        record = state.get(step)
     except Exception as e:
-        return {"error": f"step {nn} not present in state trace: {e}"}
+        return ToolResult(data={"error": f"state step not available: {e}"})
+    nn = record.step_idx
 
-    if camera == "agentview":
-        hi_artifact = data.get("world_map_hi")
-        low_artifact = data.get("world_map")
-    else:
-        hi_artifact = data.get("wrist_world_map_hi")
-        low_artifact = data.get("wrist_world_map")
+    hi_artifact = f"{camera}_world_high.npz"
+    low_artifact = f"{camera}_world.npz"
     source_artifact = hi_artifact if resolution == "high" else low_artifact
-    if not source_artifact:
-        return {
-            "error": (
-                f"{camera} {resolution}-resolution world map not recorded "
-                f"for step {nn}"
-            )
-        }
+    if source_artifact not in record.artifacts:
+        return ToolResult(
+            data={
+                "error": (
+                    f"{camera} {resolution}-resolution world map not recorded for step {nn}"
+                )
+            }
+        )
 
     try:
-        world_path = artifact_path(get_output_dir(), "world", step=nn, camera=camera, resolution=resolution)
-        world_map = np.load(world_path)
+        world_map = state.load(str(source_artifact), step=nn)
     except Exception as e:
-        return {
-            "error": (
-                f"{camera} {resolution}-resolution artifact not found "
-                f"for step {nn}: {e}"
-            )
-        }
+        return ToolResult(
+            data={
+                "error": (
+                    f"{camera} {resolution}-resolution artifact not found "
+                    f"for step {nn}: {e}"
+                )
+            }
+        )
 
     height, width = world_map.shape[:2]
 
     if region_mode:
         if row_range is None or col_range is None:
-            return {
-                "error": "region mode needs BOTH row_range=[r0,r1] and col_range=[c0,c1]"
-            }
+            return ToolResult(
+                data={
+                    "error": (
+                        "region mode needs BOTH row_range=[r0,r1] and col_range=[c0,c1]"
+                    )
+                }
+            )
         try:
             r0, r1 = int(row_range[0]), int(row_range[1])
             c0, c1 = int(col_range[0]), int(col_range[1])
         except Exception:
-            return {"error": "row_range/col_range must each be [min, max] integers"}
+            return ToolResult(
+                data={"error": "row_range/col_range must each be [min, max] integers"}
+            )
         r0, r1 = sorted((max(0, r0), min(height, r1)))
         c0, c1 = sorted((max(0, c0), min(width, c1)))
         if r1 <= r0 or c1 <= c0:
-            return {
-                "error": (
-                    f"empty region after clamping to image {height}x{width}: "
-                    f"rows [{r0},{r1}] cols [{c0},{c1}]"
-                )
-            }
-        window = world_map[r0:r1, c0:c1].reshape(-1, world_map.shape[2]).astype(
-            np.float64
+            return ToolResult(
+                data={
+                    "error": (
+                        f"empty region after clamping to image {height}x{width}: "
+                        f"rows [{r0},{r1}] cols [{c0},{c1}]"
+                    )
+                }
+            )
+        window = (
+            world_map[r0:r1, c0:c1].reshape(-1, world_map.shape[2]).astype(np.float64)
         )
         finite = np.isfinite(window).all(axis=1) & (
             np.abs(window[:, :3]).sum(axis=1) > 1e-6
@@ -1847,66 +1606,82 @@ def back_project(
         if z_max is not None:
             pts = pts[pts[:, 2] <= float(z_max)]
         if pts.shape[0] < 8:
-            return {
-                "error": (
-                    f"too few valid pixels in region after z-filter "
-                    f"({int(pts.shape[0])}); widen the window or the z band"
-                ),
-                "n_valid_before_zfilter": n_total,
-            }
+            return ToolResult(
+                data={
+                    "error": (
+                        f"too few valid pixels in region after z-filter "
+                        f"({int(pts.shape[0])}); widen the window or the z band"
+                    ),
+                    "n_valid_before_zfilter": n_total,
+                }
+            )
         xs, ys, zs = pts[:, 0], pts[:, 1], pts[:, 2]
         center = [
             round(float((xs.min() + xs.max()) / 2.0), 4),
             round(float((ys.min() + ys.max()) / 2.0), 4),
             round(float(np.median(zs)), 4),
         ]
-        return {
-            "camera": camera,
-            "resolution": resolution,
-            "mode": "region",
-            "row_range": [r0, r1],
-            "col_range": [c0, c1],
-            "z_band": [z_min, z_max],
-            "center_xyz": center,
-            "median_xyz": [
-                round(float(np.median(xs)), 4),
-                round(float(np.median(ys)), 4),
-                round(float(np.median(zs)), 4),
-            ],
-            "n_valid": int(pts.shape[0]),
-            "step": nn,
-            "image_size": [height, width],
-            "source_artifact": source_artifact,
-        }
+        return ToolResult(
+            data={
+                "camera": camera,
+                "resolution": resolution,
+                "mode": "region",
+                "row_range": [r0, r1],
+                "col_range": [c0, c1],
+                "z_band": [z_min, z_max],
+                "center_xyz": center,
+                "median_xyz": [
+                    round(float(np.median(xs)), 4),
+                    round(float(np.median(ys)), 4),
+                    round(float(np.median(zs)), 4),
+                ],
+                "n_valid": int(pts.shape[0]),
+                "step": nn,
+                "image_size": [height, width],
+                "source_artifact": source_artifact,
+            }
+        )
 
     if row < 0 or row >= height or col < 0 or col >= width:
-        return {
-            "error": (
-                f"pixel ({row},{col}) out of bounds; {camera} image is "
-                f"{height}x{width}"
-            )
-        }
+        return ToolResult(
+            data={
+                "error": (
+                    f"pixel ({row},{col}) out of bounds; {camera} image is {height}x{width}"
+                )
+            }
+        )
 
     depth_m = None
     if source_artifact == low_artifact:
         try:
-            depth = _load_depth(camera, nn)
+            depth_artifact = f"{camera}_depth.npz"
+            if depth_artifact not in record.artifacts:
+                raise FileNotFoundError(depth_artifact)
+            depth = state.load(depth_artifact, step=nn)
+            if depth.ndim == 3:
+                depth = depth[..., 0]
         except Exception as e:
-            return {"error": f"{camera} depth not found for step {nn}: {e}"}
+            return ToolResult(
+                data={"error": f"{camera} depth not found for step {nn}: {e}"}
+            )
         depth_m = float(depth[row, col])
         if not np.isfinite(depth_m) or depth_m <= 0 or depth_m > 10:
-            return {
-                "error": (
-                    f"invalid {camera} depth {depth_m:.3f}m at pixel "
-                    f"({row},{col}); pick a different pixel"
-                )
-            }
+            return ToolResult(
+                data={
+                    "error": (
+                        f"invalid {camera} depth {depth_m:.3f}m at pixel "
+                        f"({row},{col}); pick a different pixel"
+                    )
+                }
+            )
     world_xyz_raw = world_map[row, col]
     if (
         not np.isfinite(world_xyz_raw).all()
         or float(np.abs(world_xyz_raw[:3]).sum()) <= 1e-6
     ):
-        return {"error": f"invalid {camera} world xyz at pixel ({row},{col})"}
+        return ToolResult(
+            data={"error": f"invalid {camera} world xyz at pixel ({row},{col})"}
+        )
     world_xyz = [round(float(v), 4) for v in world_xyz_raw[:3]]
 
     out = {
@@ -1920,4 +1695,4 @@ def back_project(
     }
     if depth_m is not None:
         out["depth_m"] = round(depth_m, 4)
-    return out
+    return ToolResult(data=out)

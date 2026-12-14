@@ -4,9 +4,9 @@ Add an Action Primitive
 An *action primitive* in RPent turns a tool call into an action that
 the environment can execute. It can be a learned policy (a VLA, a WAM,
 a diffusion planner) or a scripted routine (``move_to``,
-``open_gripper``). This page explains how to add either type.
+``open_gripper``). This page covers tool declaration, registration and execution.
 
-Two types of primitives
+Two Types of Primitives
 -----------------------
 
 .. list-table::
@@ -18,172 +18,134 @@ Two types of primitives
      - Examples
    * - **Model-based**
        (VLA / WAM / diffusion / …)
-     - Runs in its own process (``vla_server``) and is called through
+     - Runs in its own model service process and is called through
        a *model client* held by the toolkit.
      - Pi0.5 (LIBERO), RLDX-1 (RoboCasa)
    * - **Scripted**
        (kinematic / heuristic)
-     - Runs in the agent process, with an optional driver-side RPC for
+     - Runs in the agent process, with an optional server-side RPC for
        kinematics. It does not load model weights.
      - ``move_to``, ``rotate_wrist``, ``release``,
        ``back_project``
 
 From the LLM's perspective, both types expose the same interface: a
-tool schema, a primitive-driver method, and a state dump after the
+tool schema, a primitives method, and a state dump after the
 call. They differ only in how the method is implemented.
 
-Add a scripted primitive
+Add a Scripted Primitive
 ------------------------
 
-Adding a scripted primitive usually involves three steps:
+Declare the method on the robot's primitives class and register its bound tool:
 
-1. **Add a method to the primitive driver.** Add the method to the
-   current environment's primitive-driver class, such as
-   ``LiberoPrimitives`` or ``MyRobotPrimitives``. The method accepts
-   the tool-call arguments, performs the work, usually through one or
-   more ``self._env.step(...)`` calls, and returns a small log ``dict``.
+.. code-block:: python
 
-   .. code-block:: python
+   from rpent.tools import ToolResult, iter_tools, tool
 
-      def open_drawer(self, dx: float = 0.15) -> dict:
-          # Move end-effector back by dx while gripper is closed.
-          for _ in range(N):
-              self._env.step(build_open_drawer_chunk(dx))
-          return {"ok": True, "dx": dx}
+   class MyRobotPrimitives:
+       @tool
+       def open_drawer(self, dx: float = 0.15) -> ToolResult:
+           """Pull the grasped drawer handle backwards.
 
-2. **Add the tool schema.** Add an entry to ``TOOLS_SPEC`` in
-   ``toolkit.py``:
+           Args:
+               dx: Pull distance in meters.
+           """
+           self._env.step(build_open_drawer_chunk(dx))
+           return ToolResult(data={"ok": True, "dx": dx})
 
-   .. code-block:: python
+   # In the toolkit, after constructing self._primitives:
+   self.add_tools(iter_tools(self._primitives))
 
-      {
-          "name": "open_drawer",
-          "description": "Pull the currently-grasped drawer handle "
-                         "backwards by ``dx`` meters.",
-          "input_schema": {
-              "type": "object",
-              "properties": {"dx": {"type": "number"}},
-              "required": [],
-          },
-      }
-
-3. **Register the tool in the toolkit.** Route it through the toolkit's
-   ``_step`` helper so that state is re-rendered after execution:
-
-   .. code-block:: python
-
-      self.add_tool("open_drawer", OPEN_DRAWER_SPEC,
-                    lambda **kw: self._step("open_drawer", **kw))
-
-After these steps, the ``api``, ``claude_code``, and ``codex`` planners
-can all call the primitive without any other code changes.
+Type annotations and the docstring define the model-facing schema. Toolkit
+validates arguments and captures state through ``get_env_state`` after execution.
+Use ``@tool(readonly=True)`` for readers such as ``view_env_state`` and
+``back_project``. For module-level tools, exclude internal resources with
+``@tool(exclude=("state",))`` and bind them with ``Tool.with_handler``.
+All online planners use the registered declarations.
 
 .. _add-primitive-model-based:
 
-Add a VLA (or other model-based primitive)
-------------------------------------------
+Model-backed Tools
+------------------
 
-Because the model runs in its own process, adding a model-based
-primitive requires a few additional components:
+For VLA/WAM services, clients, adapters and session lifecycle, follow
+:doc:`add_action_model`. The platform tool calls its model client, executes the
+returned native action chunk through the environment, and returns a
+``ToolResult``. Register it with the same ``@tool`` and ``iter_tools``
+mechanism used above.
 
-1. **Write ``vla_server.py``.** This process owns only the model weights
-   and CUDA context. Subclass :class:`rpent.utils.rpc.RpcFacade` and
-   expose your model methods (e.g. ``predict``) via ``_dispatch``:
+Check Whether a Failed Action Ran
+---------------------------------
 
-   - The default transport is **HTTP** (JSON over ``POST /call``),
-     which works well for flat ``image + state`` payloads such as the
-     LIBERO / Pi0.5 pattern.
-   - Switch to **socket RPC** (``--transport socket``) if your obs is
-     a nested dict of numpy arrays with history stacks (avoids the
-     JSON re-encode overhead).
+A gripper may have closed even if the camera missed the next frame. By default,
+Toolkit sets ``execution_uncertain=True`` on the returned ``ToolResult`` if the
+action handler raises or if ``get_env_state`` raises after the action.
 
-   ``RpcFacade.serve`` handles transport binding, ``healthz``,
-   ``shutdown``, parent-death detection, and resource cleanup. You
-   only need to implement the model-specific methods.
+- If your backend returns without confirming whether an action ran, return
+  ``ToolResult(data={"error": "No gripper acknowledgement"}, execution_uncertain=True)``.
+  The caller can then check the gripper before retrying.
+- If a readonly tool writes to a file, a failed write can leave the file
+  partially updated. Use ``@tool(readonly=True, uncertain_on_error=True)``
+  for tools like ``write_text_file``.
 
-2. **Write a model client.** Create a lightweight class that wraps an
-   :class:`rpent.utils.rpc.RpcClient` (either :class:`HttpRpcClient` or
-   :class:`SocketRpcClient`) and exposes the model's API.
-   See ``rpent.utils.vla_client.VLAClient`` for the LIBERO implementation.
+Observe the Environment Between Calls
+-------------------------------------
 
-3. **Add a method to the primitive driver.** In the current
-   environment's primitive-driver class, call the model client, pass
-   the returned action chunk to the environment, and return a log
-   ``dict``:
+Call ``Toolkit.refresh_observation()`` to check the gripper's position before
+issuing another command. The refresh waits for any running tools to finish
+and completes before the next tool starts. It uses no planner tool calls.
 
-   .. code-block:: python
+When exporting or replaying actions, skip ``{"action": "refresh_observation"}``.
+This step contains an observation. For a replayable action, put the tool name
+and arguments in ``StepRecord.command``. Record who issued it separately.
 
-      def mymodel_pick(self, target: str) -> dict:
-          obs = self._env.get_obs()
-          chunk = self._model.predict(obs, instruction=f"pick {target}")
-          self._env.chunk_step(chunk)
-          return {"model": "mymodel", "target": target}
+Single-threaded Serve (EGL-rendering Backends)
+----------------------------------------------
 
-4. **Add the tool schema and register it in the toolkit.** Follow the
-   same pattern as for a scripted primitive.
+Most backends use the ``serve`` inherited from their base class, which
+spawns a worker thread per request. If your server process renders with EGL
+(e.g. robosuite / MuJoCo offscreen rendering, see ``render_camera``), the
+EGL context must stay on one thread, and concurrent dispatch would break
+context affinity.
 
-5. **Wire the components together in ``__init__.py``.** The
-   environment's ``get_toolkit`` builds the toolkit with
-   ``primitives_kwargs``:
+Mix :class:`~rpent.utils.rpc.main_thread_serve.MainThreadServeMixin` into
+your facade class (**before** ``BaseEnvFacade`` / ``BaseVLAFacade``) and
+inherit the ``serve`` it overrides — it runs the transport server on a
+daemon thread but executes every dispatch serially on the thread that
+called ``serve`` (normally the process main thread), handing requests from
+the transport thread over via a work queue:
 
-   .. code-block:: python
+.. code-block:: python
 
-      def get_toolkit(*, primitives_kwargs, video_path=None):
-          from robots.myrobot.toolkit import MyRobotToolkit
-          return MyRobotToolkit(
-              primitives_kwargs=primitives_kwargs,
-              video_path=video_path,
-          )
+   from rpent.utils.rpc.main_thread_serve import MainThreadServeMixin
+   from rpent.components.env.facade import BaseEnvFacade
 
-   The environment package's ``_init_runtime`` builds
-   ``primitives_kwargs``, for example
-   ``{"env": MyRobotEnvClient(...), "model": MyModelClient(...)}``.
-   The toolkit constructor then forwards it to the primitive driver.
+   class MyEnvFacade(MainThreadServeMixin, BaseEnvFacade):
+       ...
 
-Reuse an existing vla_server across runs
-----------------------------------------
+   facade.serve(transport="http", host=host, port=port)  # dispatch on the main thread
 
-Model servers often take a long time to start, so the runner can
-connect to an instance that is already running:
+The overridden ``serve`` keeps the same contract as
+:class:`~rpent.utils.rpc.RpcFacade`'s ``serve``: it still supports
+``healthz`` / ``shutdown``, parent-watch, and sessions (when constructed
+with ``enable_sessions=True``, ``serve`` still requires ``session_sweep_s``).
+Subclasses do **not** need to override ``serve`` to delegate — just inherit
+it (see ``RoboCasaEnvFacade`` in ``components/sim/robocasa/env_server.py``).
+Backends that do not need EGL single-threading keep the plain inherited
+``serve``.
 
-.. code-block:: bash
-
-   rpent --env libero --vla-endpoint http://vla-host:8000 ...
-
-If the model keeps per-episode state, expose a ``vla_reset`` RPC and
-call it between tasks. The same server process can then be reused safely
-across sequential runs.
-
-Design principles for a new primitive
+Design Principles for a New Primitive
 -------------------------------------
 
 - **Tools describe intent, not motion.** A good tool name is
   ``pi0_pick``, not ``execute_action_chunk_of_length_20``.
-- **Every tool ends with a state dump.** The next turn depends on
-  the state dump reflecting the post-action world. Don't let the
-  primitive return before the render finishes.
-- **Return small dicts.** Tool return values are fed back to the LLM
-  as text. Store larger content, such as images, depth data, and
-  ``states.json``, in the state dump instead.
+- **Stateful tools capture state before returning to the planner.** Toolkit
+  calls ``get_env_state`` after the handler while retaining exclusive execution.
+  ``readonly`` tools skip this capture and may run alongside other readonly tools.
+- **Keep result data small.** Tool return values are fed back to the LLM
+  as text. Save larger observations through ``EnvState.save``; ``EnvState``
+  automatically records each logical base name in its owned
+  ``StepRecord.artifacts`` set. Expose images through ``view_env_state`` and
+  geometry through environment tools rather than returning raw paths.
 - **Guardrails belong in env_server**, not in the toolkit. The LLM
   can and will call any tool with any arguments; workspace bounds
-  and safety clamps must be enforced on the driver side.
-
-Beyond VLAs
------------
-
-The same pattern extends to non-VLA model primitives:
-
-- **World Action Models (WAM)** — imagination-based rollouts that
-  produce a plan the env then executes. Wire them exactly like a
-  VLA: their own process, their own client.
-- **Diffusion planners / MPC** — same shape; the "action" the tool
-  returns may be a trajectory rather than a single chunk, and the
-  ``env_server`` steps it out.
-- **Multiple primitives sharing one server** — a single
-  ``vla_server`` can host several models; the tool decides which
-  head to call via a ``model`` kwarg on ``predict``.
-
-Regardless of the implementation, the framework contract remains
-unchanged: model process → model client → primitive-driver method →
-tool schema → ``Toolkit.add_tool``.
+  and safety clamps must be enforced on the server side.
