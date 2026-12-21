@@ -14,7 +14,12 @@
 
 """Single-Franka observation and grounding tools for the stateless planner."""
 
+import ast
 import base64
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Annotated, Any, Literal
 
@@ -23,19 +28,24 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 from scipy.spatial.transform import Rotation
 
 from robots.franka import perception as franka_perception
-from robots.franka.flash.common import localize, tcp_pose, vector
+from robots.franka.flash.common import GroundingError, localize, tcp_pose, vector
 from robots.franka.native.symmetry import (
     canonicalize_parallel_jaw_goal,
     rotation_within_workspace,
 )
 from robots.franka.runtime_config import get_robot_config_path, load_mapping
-from robots.franka.toolkit import FrankaToolkit
+from robots.franka.toolkit import FrankaToolkit, _encode_rgb_png
 from robots.franka.tools import view_env_state
+from rpent import experiment_metrics as metrics
 from rpent.session import StepRecord
 from rpent.tools import ToolResult, iter_tools, tool
 
 XYZ = Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]
 Quaternion = Annotated[list[FiniteFloat], Field(min_length=4, max_length=4)]
+
+
+def _not_dispatched(message: str) -> ToolResult:
+    return ToolResult(data={"error": message, "motion_attempted": False})
 
 
 def _wrap_angle(angle: float) -> float:
@@ -49,6 +59,228 @@ class VisualTarget(BaseModel):
     camera: Literal["agentview", "wrist"] = "agentview"
     intent: Literal["locate", "pregrasp"] = "locate"
     offset_xyz: XYZ = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+
+
+def _visual_key(line):
+    """Read a literal target without evaluating planner code."""
+    if not line:
+        return None
+    try:
+        calls = [
+            n
+            for n in ast.walk(ast.parse(line))
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "robo"
+            and n.func.attr in {"move_pose", "ground"}
+        ]
+        if len(calls) != 1:
+            return None
+        call = calls[0]
+        args = {k.arg: k.value for k in call.keywords}
+        if call.func.attr == "move_pose":
+            opts = ast.literal_eval(args["target"])
+        else:
+            opts = {
+                name: ast.literal_eval(args[name] if name in args else call.args[i])
+                for i, name in enumerate(("query", "camera", "intent"))
+                if name in args or i < len(call.args)
+            }
+        if (
+            not isinstance(opts, dict)
+            or not isinstance(opts.get("query"), str)
+            or not opts["query"].strip()
+        ):
+            return None
+        return (
+            opts["query"],
+            str(opts.get("camera", "agentview")),
+            str(opts.get("intent", "locate")),
+        )
+    except (ValueError, SyntaxError, KeyError, TypeError, RecursionError):
+        return None
+
+
+class ShadowGrounding:
+    """Prefetch candidate pixels. Only execution-time depth can supply a motion target."""
+
+    def __init__(self, env, selector):
+        self.env = env
+        self.selector = selector
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix="molmo-shadow")
+        self.active = self.next_key = self.key = self.sample = None
+        self.prefetch = os.getenv("RPENT_TRACKING") == "prefetch"
+        self.candidate = None
+        self.generation = 0
+        self.busy = False
+        self.resolving = False
+        self.closed = False
+
+    def _select(self):
+        key = self.active or self.next_key
+        if key != self.key:
+            self.key = key
+            self.generation += 1
+            self.sample = self.candidate = None
+            metrics.log("track_target", generation=self.generation, target=key)
+
+    def update(self, event, running, pending, closed):
+        with self.lock:
+            if closed:
+                self.closed = True
+                self.active = self.next_key = None
+            else:
+                if event == "claim":
+                    self.active = _visual_key(running)
+                elif not running:
+                    self.active = None
+                self.next_key = next(
+                    (k for line in pending if (k := _visual_key(line))), None
+                )
+            self._select()
+
+    def ticket(self):
+        with self.lock:
+            if self.closed or self.busy or self.resolving or not self.key:
+                return None
+            if self.prefetch and (self.active or self.key[1] != "agentview"):
+                return None
+            return self.generation, self.key, time.monotonic()
+
+    def offer(self, ticket, frame):
+        if ticket is None or "tracking_id" not in frame:
+            return
+        with self.lock:
+            if (
+                self.closed
+                or self.resolving
+                or ticket[0] != self.generation
+                or self.busy
+            ):
+                return
+            self.busy = True
+            self.pool.submit(self._poll, ticket, frame)
+
+    def _poll(self, ticket, frame):
+        gen, key, start = ticket
+        query, camera, intent = key
+        seq = frame["tracking_id"]
+        point = None
+        error = None
+        try:
+            rgb = (
+                frame["main_images"]
+                if camera == "wrist"
+                else frame["extra_view_images"][0]
+            )
+            result = self.selector.ground(_encode_rgb_png(rgb), query, timeout_s=2)
+            if not result.found or result.point_xy is None:
+                error = "not_found"
+            else:
+                x, y = result.point_xy
+                if not (0 <= x < rgb.shape[1] and 0 <= y < rgb.shape[0]):
+                    raise ValueError("invalid pixel")
+                with self.lock:
+                    if gen != self.generation or self.closed:
+                        error = "superseded"
+                        return
+                proj = self.env.edge_call(
+                    "edge.track_project", seq, camera=camera, row=int(y), col=int(x)
+                )
+                error = proj.get("error")
+                if not error:
+                    point = vector(proj["point_base"]).tolist()
+        except Exception as exc:
+            error = type(exc).__name__
+        finally:
+            with self.lock:
+                stale = gen != self.generation or self.closed
+                if not stale:
+                    self.sample = (seq, start, point)
+                    self.candidate = (
+                        (rgb.copy(), int(x), int(y))
+                        if self.prefetch and point is not None
+                        else None
+                    )
+                self.busy = False
+            metrics.log(
+                "track_sample",
+                generation=gen,
+                frame_id=seq,
+                xyz=point,
+                error=error,
+                stale=stale,
+                elapsed_s=time.monotonic() - start,
+            )
+
+    def begin_read(self):
+        # Only count samples already available before authoritative grounding.
+        with self.lock:
+            self.resolving = True
+            return self.sample
+
+    def validate_pixel(self, key, sample, image, project):
+        """Reject stale pixels, changed local appearance or inconsistent fresh depth."""
+        with self.lock:
+            if (
+                not self.prefetch
+                or self.active != key
+                or key[1] != "agentview"
+                or sample is not self.sample
+                or not self.candidate
+            ):
+                return None, "unavailable"
+            previous, x, y = self.candidate
+        _, start, point = sample
+        if time.monotonic() - start > 1.25:
+            return None, "expired"
+        current = image()
+        if (
+            previous.shape != current.shape
+            or min(x, y, current.shape[1] - x, current.shape[0] - y) < 32
+        ):
+            return None, "bounds"
+        region = np.s_[y - 32 : y + 32, x - 32 : x + 32]
+        diff = np.abs(previous[region].astype(np.int16) - current[region])
+        if diff.reshape(8, 8, 8, 8, 3).mean(axis=(1, 3, 4)).max() > 12:
+            return None, "changed"
+        fresh = project(camera="third_person", row=y, col=x)
+        if fresh.get("error") or fresh.get("point_base") is None:
+            return None, "depth"
+        xyz = vector(fresh["point_base"])
+        if np.linalg.norm(xyz - point) > 0.005:
+            return None, "drift"
+        if time.monotonic() - start > 1.25:
+            return None, "expired"
+        return xyz, "hit"
+
+    def consume(self, key, actual, decision_time, sample):
+        with self.lock:
+            self.resolving = False
+            if key != self.active:
+                return
+            gen = self.generation
+            self.active = None
+            self._select()
+        seq, start, point = sample or (None, None, None)
+        metrics.log(
+            "track_compare",
+            generation=gen,
+            frame_id=seq,
+            actual=actual,
+            xyz=point,
+            age_s=decision_time - start if start is not None else None,
+            delta_mm=float(np.linalg.norm(np.subtract(actual, point)) * 1000)
+            if actual is not None and point is not None
+            else None,
+        )
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+        self.pool.shutdown(wait=True, cancel_futures=True)
 
 
 class StatelessFrankaToolkit(FrankaToolkit):
@@ -68,10 +300,20 @@ class StatelessFrankaToolkit(FrankaToolkit):
         self._grasp_offset = vector(
             runtime["env"].meta.get("global_grasp_offset_base_m", [0, 0, 0])
         )
+        self._locating = False
         self._gripper_failed = False
         self._selector = runtime.pop("stateless_grounder")
         self._workspace = load_mapping(get_robot_config_path())["workspace"]
         super().__init__(runtime_kwargs=runtime, **kwargs)
+        self.tracking = None
+        if (
+            self._native
+            and self._selector is not None
+            and os.getenv("RPENT_CONTINUOUS_PLANNER") == "1"
+            and os.getenv("RPENT_TRACKING") in {"shadow", "prefetch"}
+            and os.getenv("RPENT_IMAGE_SOCKET")
+        ):
+            self.tracking = ShadowGrounding(self._primitives.env, self._selector)
         if reference is not None:
             from PIL import Image
 
@@ -132,6 +374,44 @@ class StatelessFrankaToolkit(FrankaToolkit):
         if self._selector is not None:
             self.add_tool(self.ground)
 
+    def observer_arguments(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Describe the last measured gripper state only to the observer."""
+        if not self._native:
+            return args
+        if name == "set_gripper":
+            mode = args.get("mode")
+            opened = args.get("open")
+            if isinstance(opened, bool):
+                implied = "open" if opened else "close"
+                if mode is not None and mode != implied:
+                    return args
+                mode = implied
+            if mode in ("open", "close"):
+                return {**args, "gripper": mode}
+            return args
+        if name not in {"move_delta", "move_pose"}:
+            return args
+        raw = self.state.get().state.get("raw_base_state") or {}
+        status = raw.get("gripper") or {}
+        if not isinstance(status, dict) or self._gripper_failed:
+            return args
+        if any(
+            status.get(k) != v
+            for k, v in (("fault", 0), ("gACT", 1), ("gSTA", 3), ("gGTO", 1))
+        ):
+            return args
+        position = status.get("position")
+        if type(position) is not int or not 0 <= position <= 255:
+            return args
+        feedback = (status.get("position_echo"), status.get("gOBJ"))
+        if feedback == (0, 3) and raw.get("gripper_open") is True and position <= 3:
+            intent = "open"
+        elif feedback == (255, 2) and raw.get("gripper_open") is False and position > 3:
+            intent = "hold"
+        else:
+            return args
+        return {**args, "gripper": intent, "measured_position_register": position}
+
     def snapshot_observation_images(self) -> tuple[list[dict], list[bytes]]:
         """Return cached RGB views for asynchronous action monitoring."""
         snapshot = view_env_state(state=self.state)
@@ -165,6 +445,7 @@ class StatelessFrankaToolkit(FrankaToolkit):
                     "wrist_depth.npy",
                 )
                 if name in record.artifacts
+                or name in record.state.get("edge_depths", ())
             ]
             + (
                 ["reference.png"]
@@ -191,6 +472,66 @@ class StatelessFrankaToolkit(FrankaToolkit):
                 if key in receipt
             },
         }
+
+    def interrupt_motion(self, motion_id):
+        return self._primitives.env.interrupt_motion(motion_id)
+
+    def planner_observation(self) -> ToolResult:
+        """Sample the native camera streams and measured TCP during an action."""
+        retry_gripper = self._gripper_failed
+        locating = self._locating
+        if self.tracking is None:
+            frame = self._primitives.env.planner_frame()
+        else:
+            ticket = self.tracking.ticket()
+            frame = self._primitives.env.planner_frame(tracking=ticket is not None)
+            self.tracking.offer(ticket, frame)
+        raw = frame["planner_state"]["raw_base_state"]
+        pose = tcp_pose(frame["planner_state"], "franka")
+        robot = {
+            key: raw[key] for key in ("gripper", "gripper_open", "motion_reference")
+        }
+        robot.update(
+            eef_position_world_m=pose[:3].tolist(),
+            eef_quaternion_xyzw=pose[3:].tolist(),
+        )
+        state = {
+            "task": self._primitives.task_description,
+            **self._task_requirements,
+            "robot": robot,
+        }
+        motion = raw.get("active_translation")
+        if motion is not None:
+            start, target = map(np.asarray, motion)
+            state["execution"] = {
+                "phase": "motion_in_progress",
+                "motion_id": raw.get("motion_id"),
+                "start_xyz_m": start.round(4).tolist(),
+                "target_xyz_m": target.round(4).tolist(),
+                "distance_to_target_m": round(
+                    float(np.linalg.norm(target - pose[:3])), 4
+                ),
+            }
+        elif raw.get("gripper_feedback_pending"):
+            state["execution"] = {
+                "phase": "gripper_feedback_pending",
+                "last_sample_only": raw.get("last_gripper_sample"),
+            }
+        elif locating and self._locating:
+            state["execution"] = {"phase": "locating_target"}
+        if retry_gripper and not raw.get("gripper_feedback_pending"):
+            # Match observe() after a failed grasp, once a new observation exists.
+            self._gripper_failed = False
+        return ToolResult(
+            data={
+                "state": state,
+                "images": [{"camera": "agentview"}, {"camera": "wrist"}],
+            },
+            images=[
+                _encode_rgb_png(frame["extra_view_images"][0]),
+                _encode_rgb_png(frame["main_images"]),
+            ],
+        )
 
     @tool(readonly=True)
     def observe(self) -> ToolResult:
@@ -222,6 +563,10 @@ class StatelessFrankaToolkit(FrankaToolkit):
             raise ValueError("Unknown or expired observation reference")
         if ref == "reference.png":
             array = self.state.load(ref, step=None)
+        elif ref.split("/", 1)[1] in record.state.get("edge_depths", ()):
+            array = self._primitives.env.edge_call(
+                "edge.depth", record.state["edge_frame"], name=ref.split("/", 1)[1]
+            )["main_depths"]
         else:
             array = self.state.load(ref.split("/", 1)[1], step=record.step_idx)
         value = np.ascontiguousarray(array)
@@ -245,17 +590,63 @@ class StatelessFrankaToolkit(FrankaToolkit):
         """Locate a visible point in base metres. Use intent=pregrasp for a grasp target."""
         if not query.strip():
             raise ValueError("ground requires a nonempty query")
-        step = self.state.get().step_idx
-        xyz = localize(
-            self.state,
-            "franka",
-            {
-                "camera": "third_person" if camera == "agentview" else camera,
-                "phrase": query,
-            },
-            self._selector,
-            step=step,
-        )
+        record = self.state.get()
+        step = record.step_idx
+        options = {}
+        if "edge_frame" in record.state:
+
+            def project(**kwargs):
+                return self._primitives.env.edge_call(
+                    "edge.project", record.state["edge_frame"], **kwargs
+                )
+
+            options["project"] = project
+        xyz = None
+        sample = self.tracking.begin_read() if self.tracking is not None else None
+        decision_time = time.monotonic()
+        try:
+            if (
+                self._locating
+                and self.tracking is not None
+                and self.tracking.prefetch
+                and "project" in options
+            ):
+                try:
+                    xyz, reason = self.tracking.validate_pixel(
+                        (query, camera, intent),
+                        sample,
+                        lambda: self.state.load("camera.png", step=step),
+                        options["project"],
+                    )
+                except (ValueError, TypeError, KeyError):
+                    xyz, reason = None, "invalid"
+                metrics.log(
+                    "ground_prefetch",
+                    reason=reason,
+                    step=step,
+                    frame_id=sample[0] if sample else None,
+                    elapsed_s=time.monotonic() - decision_time,
+                )
+            if xyz is None:
+                xyz = localize(
+                    self.state,
+                    "franka",
+                    {
+                        "camera": "third_person" if camera == "agentview" else camera,
+                        "phrase": query,
+                    },
+                    self._selector,
+                    step=step,
+                    **options,
+                )
+        finally:
+            if self.tracking is not None:
+                self.tracking.consume(
+                    (query, camera, intent),
+                    xyz.tolist() if xyz is not None else None,
+                    decision_time,
+                    sample,
+                )
         offset = (
             self._grasp_offset
             if camera == "agentview" and intent == "pregrasp"
@@ -316,29 +707,41 @@ class StatelessFrankaToolkit(FrankaToolkit):
     ) -> ToolResult:
         """Move to absolute XYZ or freshly locate target.query, with optional orientation (quaternion_xyzw or target_yaw; parallel-jaw 180-deg symmetry canonicalized when open)."""
         if (position_xyz is None) == (target is None):
-            raise ValueError("supply exactly one of position_xyz or target")
+            return _not_dispatched("supply exactly one of position_xyz or target")
         if quaternion_xyzw is not None and target_yaw is not None:
-            raise ValueError("supply at most one of quaternion_xyzw or target_yaw")
+            return _not_dispatched(
+                "supply at most one of quaternion_xyzw or target_yaw"
+            )
         if target is not None:
             if self._selector is None:
-                raise ValueError("a visual target requires a configured grounder")
-            record = self._tools_module.dump_state(
-                self._primitives,
-                self.state,
-                command={"action": "locate_move_target"},
-                result=None,
-                elapsed_s=None,
-            )
-            self._publish_step(record)
-            self.raise_if_cancelled()
-            grounding = self.ground(target.query, target.camera, target.intent).data
+                return _not_dispatched("a visual target requires a configured grounder")
+            self._locating = True
+            try:
+                record = self._tools_module.dump_state(
+                    self._primitives,
+                    self.state,
+                    command={"action": "locate_move_target"},
+                    result=None,
+                    elapsed_s=None,
+                )
+                self._publish_step(record)
+                self.raise_if_cancelled()
+                try:
+                    grounding = self.ground(
+                        target.query, target.camera, target.intent
+                    ).data
+                except GroundingError as exc:
+                    # Localization precedes dispatch. No motion needs recovery.
+                    return _not_dispatched(str(exc))
+            finally:
+                self._locating = False
             destination = vector(grounding["world_xyz"]) + vector(target.offset_xyz)
         else:
             destination = vector(position_xyz)
         lower = vector(self._workspace["ee_pose_limit_min"][:3])
         upper = vector(self._workspace["ee_pose_limit_max"][:3])
         if np.any(destination < lower) or np.any(destination > upper):
-            raise ValueError("target is outside the configured arm workspace")
+            return _not_dispatched("target is outside the configured arm workspace")
         robot_state = self._primitives.env.get_robot_state()
         pose = tcp_pose(robot_state, "franka")
         current_rot = Rotation.from_quat(pose[3:])
@@ -348,7 +751,9 @@ class StatelessFrankaToolkit(FrankaToolkit):
             q_arr = np.asarray(quaternion_xyzw, dtype=float)
             norm = float(np.linalg.norm(q_arr))
             if not np.isfinite(q_arr).all() or abs(norm - 1.0) > 0.05 or norm < 1e-6:
-                raise ValueError("quaternion_xyzw must be a finite unit quaternion")
+                return _not_dispatched(
+                    "quaternion_xyzw must be a finite unit quaternion"
+                )
             goal_quat = (q_arr / norm).tolist()
         elif target_yaw is not None:
             current_yaw = float(current_rot.as_euler("xyz")[2])

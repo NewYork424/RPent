@@ -63,12 +63,20 @@ class NativeBackend:
         self.config = config
         self.workspace = workspace
         self._gripper_lock = threading.Lock()
+        self._last_feedback = None
         self._closed = threading.Event()
         self._motion_fault = None
+        self._active_translation = None
+        self._motion_guard = threading.Lock()
+        self._motion_id = 0
+        self._stopped_goal = None
+        self._planner_abort = threading.Event()
         self._abort = threading.Event()
         self._motions = threading.Lock()
         self.arm.observer_stop_requested = lambda: (
-            self._closed.is_set() or self._abort.is_set()
+            self._closed.is_set()
+            or self._abort.is_set()
+            or self._planner_abort.is_set()
         )
 
     def _transform(self, raw):
@@ -92,15 +100,42 @@ class NativeBackend:
         """Attach to the current state without homing or activating hardware."""
         return {"ok": True, "robot_state": self.get_robot_state()}
 
-    def get_robot_state(self) -> dict[str, Any]:
+    def _sample_gripper(self):
+        # Only the holder of _gripper_lock may touch the serial port.
+        status = self.gripper.checked_status()
+        self._last_feedback = (time.monotonic(), dict(status))
+        return status
+
+    def get_robot_state(self, *, planner=False) -> dict[str, Any]:
         """Read measured active TCP, controller pose and gripper feedback."""
+        with self._motion_guard:
+            motion = self._active_translation
+            motion_id = self._motion_id
         raw = self.arm._robot.state
         ee = np.asarray(raw.O_T_EE.matrix)
-        with self._gripper_lock:
-            status = self.gripper.checked_status()
+        extra = {}
+        if self._gripper_lock.acquire(blocking=not planner):
+            try:
+                status = self._sample_gripper()
+            finally:
+                self._gripper_lock.release()
+        else:
+            sample = self._last_feedback
+            extra = {"gripper_feedback_pending": True}
+            if sample:
+                extra["last_gripper_sample"] = dict(
+                    sample[1], age_s=round(time.monotonic() - sample[0], 3)
+                )
+            status = {}
         return {
             "raw_base_state": {
+                **extra,
                 "tcp_pose": pose7(ee @ self._transform(raw)),
+                **(
+                    {"active_translation": motion, "motion_id": motion_id}
+                    if motion is not None and motion is self._active_translation
+                    else {}
+                ),
                 "ee_pose": pose7(ee),
                 "motion_reference": "pen_tip"
                 if self.config.get("pen_offset_tcp_m") is not None
@@ -113,7 +148,7 @@ class NativeBackend:
                 "joint_positions": list(raw.q),
                 "joint_velocities": list(raw.dq),
                 "gripper": status,
-                "gripper_open": status["position"] <= 3,
+                "gripper_open": status["position"] <= 3 if status else None,
             }
         }
 
@@ -124,6 +159,37 @@ class NativeBackend:
     def get_camera_meta(self) -> dict[str, Any]:
         """Return the geometry associated with the captured views."""
         return self.cameras.meta
+
+    def request_planner_stop(self, motion_id):
+        """Atomically bind a planner stop to the currently executing trajectory."""
+        with self._motion_guard:
+            accepted = (
+                type(motion_id) is int
+                and motion_id == self._motion_id
+                and self._active_translation is not None
+                and not self._planner_abort.is_set()
+                and not self._abort.is_set()
+                and not self._closed.is_set()
+            )
+            if accepted:
+                self._planner_abort.set()
+            return {"ok": accepted, "motion_id": motion_id}
+
+    def _confirm_planner_stop(self):
+        deadline = time.monotonic() + 1
+        while True:
+            state = self.arm._robot.state
+            self.arm.check_motion_state(state)
+            dq = np.asarray(state.dq)
+            if (
+                state.robot_mode == self.arm._franky.RobotMode.Idle
+                and dq.shape == (7,)
+                and np.all(np.abs(dq) <= 0.01)
+            ):
+                return state
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Planner stop did not settle")
+            time.sleep(0.01)
 
     def abort_motion(self) -> None:
         """Request a controlled stop of the current action."""
@@ -149,7 +215,7 @@ class NativeBackend:
             raw = self.arm._robot.state
             self.arm.check_motion_state(raw)
             require_stationary(raw, self.arm._franky.RobotMode.Idle)
-            status = self.gripper.checked_status()
+            status = self._sample_gripper()
             if (
                 status["gGTO"] == 1
                 and status["position_echo"] == target
@@ -188,6 +254,7 @@ class NativeBackend:
                 opening_obstructed = obj == 1
                 return {
                     "ok": obj == 3,
+                    "target_reached": obj == 3,
                     "command_completed": True,
                     "opening_obstructed": opening_obstructed,
                     "gripper": status,
@@ -196,6 +263,7 @@ class NativeBackend:
             object_detected = obj == 2
             return {
                 "ok": object_detected,
+                "target_reached": object_detected,
                 "command_completed": True,
                 "object_detected": object_detected,
                 "gripper": status,
@@ -273,7 +341,7 @@ class NativeBackend:
             self._check_available()
             self._abort.clear()
             with self._gripper_lock:
-                status = self.gripper.checked_status()
+                status = self._sample_gripper()
                 if status["gGTO"] == 1 and status["gOBJ"] == 0:
                     try:
                         status = self._wait_gripper(status["position_echo"])
@@ -322,16 +390,63 @@ class NativeBackend:
                 )
                 goal[:3, :3] = goal_rot.as_matrix()
             self.check_workspace(goal, check_rotation=has_rotation)
-            ee_cmd = goal @ np.linalg.inv(ee_tcp)
-            try:
-                final = self.arm.move_ee_motion(
-                    ee_cmd, DEFAULT_DURATION_S, holding=holding_object
+            if self._stopped_goal is not None:
+                previous_goal, previous_delta = self._stopped_goal
+                repeated_delta = (
+                    target_xyz is None
+                    and previous_delta is not None
+                    and np.allclose(delta_xyz, previous_delta, atol=1e-6, rtol=0)
                 )
-            except ObserverStop:
-                return {"ok": False, "aborted": True, "status": "aborted"}
+                if (
+                    repeated_delta
+                    or np.linalg.norm(previous_goal - goal[:3, 3]) < 0.005
+                ):
+                    return {
+                        "ok": False,
+                        "motion_attempted": False,
+                        "error": "Repeated interrupted displacement or endpoint within 5 mm. Reobserve and replan.",
+                    }
+            ee_cmd = goal @ np.linalg.inv(ee_tcp)
+            with self._motion_guard:
+                self._motion_id += 1
+                self._active_translation = (start[:3, 3].tolist(), goal[:3, 3].tolist())
+            try:
+                stopped = False
+                try:
+                    final = self.arm.move_ee_motion(
+                        ee_cmd, DEFAULT_DURATION_S, holding=holding_object
+                    )
+                except ObserverStop:
+                    stopped = True
+                finally:
+                    with self._motion_guard:
+                        self._active_translation = None
+                        requested = self._planner_abort.is_set()
+                        self._planner_abort.clear()
+                if requested and not self._abort.is_set() and not self._closed.is_set():
+                    # A request can arrive just as the trajectory naturally ends.
+                    settled = self._confirm_planner_stop()
+                    self._stopped_goal = (
+                        goal[:3, 3].copy(),
+                        None if target_xyz is not None else vector(delta_xyz).copy(),
+                    )
+                    return {
+                        "ok": False,
+                        "aborted": True,
+                        "status": "planner_stopped",
+                        "stationary": True,
+                        "motion_id": self._motion_id,
+                        "ended_before_stop": not stopped,
+                        "final_tcp_pose": pose7(
+                            np.asarray(settled.O_T_EE.matrix) @ self._transform(settled)
+                        ),
+                    }
+                if stopped:
+                    return {"ok": False, "aborted": True, "status": "aborted"}
             except Exception as exc:
                 self._motion_fault = exc
                 raise
+            self._stopped_goal = None
             actual = np.asarray(final.O_T_EE.matrix) @ self._transform(final)
             error = np.linalg.norm(actual[:3, 3] - goal[:3, 3])
             angle_error = Rotation.from_matrix(

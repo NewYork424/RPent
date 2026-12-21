@@ -29,6 +29,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from rpent import experiment_metrics as metrics
 from rpent.utils.logging import get_logger
 
 
@@ -207,6 +208,7 @@ class NativeCameras:
                 raise RuntimeError("Femto failed to publish a camera frame")
             time.sleep(0.01)
         meta = json.loads(metadata.read_text())
+        metrics.local.frame_ns = meta.get("monotonic_ns")
         image = cv2.cvtColor(cv2.imread(str(folder / "femto.jpg")), cv2.COLOR_BGR2RGB)
         depth = None
         if not rgb_only:

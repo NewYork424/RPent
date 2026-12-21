@@ -448,6 +448,16 @@ def test_visual_move_reacquires_target_before_each_motion(tmp_path, monkeypatch)
         for _ in range(2):
             assert not toolkit.execute_tool("move_pose", args).is_error
         assert steps[0] < steps[1]
+        from robots.franka.flash.common import GroundingError
+
+        def missing_depth(*args, **kwargs):
+            raise GroundingError("no valid depth")
+
+        with monkeypatch.context() as context:
+            context.setattr("robots.franka.stateless.localize", missing_depth)
+            error = toolkit.execute_tool("move_pose", args)
+            assert error.is_error and not error.execution_uncertain
+            assert error.data["motion_attempted"] is False
         assert toolkit.execute_tool("move_pose", args).is_error
         assert toolkit.execute_tool(
             "move_pose", {**args, "position_xyz": [0, 0, 0]}
@@ -887,3 +897,73 @@ def test_stateless_move_pose_non_native_uses_workspace_bounds(
         assert rotation_within_workspace(Rotation.from_euler("z", -1.94), np_workspace)
     finally:
         toolkit.close()
+
+
+def test_continuous_receipt_does_not_wait_for_png(tmp_path, monkeypatch):
+    from threading import Event
+
+    from PIL import Image
+
+    from robots.franka import toolkit as ft
+    from rpent.dashboard.events import NullDashboardEventSink
+
+    monkeypatch.setenv("RPENT_CONTINUOUS_PLANNER", "1")
+    monkeypatch.setattr(ft, "fingerprint", lambda: {})
+    env = FakeEnv()
+    kit = ft.FrankaToolkit(
+        runtime_kwargs={"env": env, "task_description": "test"},
+        dashboard_events=NullDashboardEventSink(),
+        memory=None,
+        state_output_dir=tmp_path,
+    )
+    state = kit.state
+    state.start_frames()
+    started, release = Event(), Event()
+    write = state._write_rgb
+
+    def blocked(*args):
+        started.set()
+        assert release.wait(3)
+        return write(*args)
+
+    monkeypatch.setattr(state, "_write_rgb", blocked)
+    obs = env._obs()
+    monkeypatch.setattr(env, "get_observation", lambda: obs)
+    try:
+        result = kit.get_env_state(
+            command={"action": "move_delta"}, result={"ok": True}, elapsed_s=0.2
+        )
+        assert started.wait(1) and not result.images
+        assert result.data["step_idx"] == 1
+        assert not Path(result.data["image_cam_path"]).exists()
+        obs["extra_view_images"][:] = 99
+        assert np.all(state.load("camera.png") == 1)
+        assert np.all(state.load("wrist.png") == 0)
+    finally:
+        release.set()
+        state.close_frames()
+    assert np.all(np.asarray(Image.open(result.data["image_cam_path"])) == 1)
+    assert len(view_env_state(state=state).images) == 2
+    assert not state._frames
+
+
+def test_continuous_png_error_and_rollback(tmp_path, monkeypatch):
+    from robots.franka.toolkit import ContinuousFrameState
+
+    state = ContinuousFrameState(tmp_path)
+    state.start_frames()
+    image = np.zeros((8, 8, 3), np.uint8)
+    with pytest.raises(RuntimeError, match="failed to record"):
+        with state.record_step(state={}) as step:
+            state.save("camera.png", image, step=step)
+            raise ValueError("discard")
+    assert not any(p.is_file() for p in tmp_path.rglob("*.png"))
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(state, "_write_rgb", fail)
+    with state.record_step(state={}) as step:
+        state.save("wrist.png", image, step=step)
+    with pytest.raises(OSError, match="disk full"):
+        state.close_frames()

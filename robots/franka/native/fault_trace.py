@@ -42,10 +42,28 @@ TRANSLATION_JERK = 10000.0
 ROTATION_JERK = 8500.0
 
 
+def _contact(raw):
+    channels = {}
+    for name, size in (
+        ("K_F_ext_hat_K", 6),
+        ("O_F_ext_hat_K", 6),
+        ("tau_ext_hat_filtered", 7),
+        ("cartesian_collision", 6),
+        ("joint_collision", 7),
+    ):
+        value = getattr(raw, name, None)
+        if value is not None:
+            data = np.asarray(value, dtype=float).reshape(-1)
+            if data.size == size and np.isfinite(data).all():
+                channels[name] = data.tolist()
+    return channels
+
+
 def sample(raw: Any) -> dict[str, Any]:
     """Extract feedback channels from a Franky controller sample."""
     acceleration = raw.O_ddP_EE_c
     return {
+        **_contact(raw),
         "time_ms": raw.time.to_msec(),
         "q_rad": list(raw.q),
         "dq_rad_s": list(raw.dq),
@@ -189,7 +207,9 @@ class MotionTrace:
             ):
                 start = min(indexed)
                 rows = [
-                    decode_feedback(packets[k]) for k in sorted(packets) if k >= start
+                    indexed[k] if k in indexed else decode_feedback(packets[k])
+                    for k in sorted(packets)
+                    if k >= start
                 ]
                 return "fci_udp_verified", rows
         return "sdk_poll_only", [indexed[k] for k in sorted(indexed)]
@@ -214,6 +234,13 @@ class MotionTrace:
             end = len(rows) if fault is None else fault + 1
             rows = rows[max(0, end - 256) : end]
             details = summarize(rows)
+            for key in ("K_F_ext_hat_K", "O_F_ext_hat_K", "tau_ext_hat_filtered"):
+                values = [r[key] for r in rows if key in r]
+                if values:
+                    details["sdk_peak_abs_" + key] = np.max(
+                        np.abs(values), axis=0
+                    ).tolist()
+                    details["sdk_samples_" + key] = len(values)
             path = self.motion_log.with_name(f"franka_fault_{time.time_ns()}.json")
             if fault is not None:
                 first = rows[-1]

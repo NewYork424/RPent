@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import queue
 import random
 import threading
@@ -44,6 +45,12 @@ from rpent.stateless.async_observer import (
     AsyncEnvironmentObserver,
     ObserverVerdict,
     select_observer_reference_images,
+)
+from rpent.stateless.continuous import (
+    INSTRUCTIONS,
+    ContinuousPlan,
+    planner_view,
+    queue_preface,
 )
 from rpent.stateless.contracts import (
     DEFAULT_CAPACITY_FAST_RETRIES,
@@ -588,6 +595,22 @@ class StatelessCodeLoop(Planner):
             transport=self.backend.transport_name,
             model=self.backend.model_name,
         )
+        continuous = os.getenv("RPENT_CONTINUOUS_PLANNER") == "1"
+        if continuous:
+            if self.async_observer is not None or not hasattr(
+                toolkit.underlying_toolkit, "planner_observation"
+            ):
+                raise ValueError("Expected live planner observations and no observer")
+            from rpent.prompt.stateless_code import STRUCTURED_SUBMISSION_PROTOCOL
+
+            protocol = STRUCTURED_SUBMISSION_PROTOCOL.replace(
+                "After acknowledgement the host ends model generation, executes the accepted\n"
+                "cell, and supplies execution results and current images in the NEXT decision.",
+                INSTRUCTIONS,
+            )
+            effective_system_prompt = effective_system_prompt.replace(
+                STRUCTURED_SUBMISSION_PROTOCOL, protocol
+            )
         (self.output_dir / "system_prompt.txt").write_text(
             effective_system_prompt, encoding="utf-8"
         )
@@ -612,6 +635,14 @@ class StatelessCodeLoop(Planner):
 
         if self.async_observer is not None:
             self.async_observer.set_output_dir(self.output_dir)
+
+            def _observer_arguments(entry: dict[str, Any]) -> dict[str, Any]:
+                args = dict(entry.get("arguments") or {})
+                robot = getattr(toolkit, "underlying_toolkit", None)
+                adapt = getattr(robot, "observer_arguments", None)
+                if callable(adapt):
+                    return adapt(str(entry.get("tool") or ""), args)
+                return args
 
             def _on_act_completed(
                 entry: dict[str, Any],
@@ -641,7 +672,7 @@ class StatelessCodeLoop(Planner):
                     cell_index=int(entry.get("cell") or toolkit.current_cell or 0),
                     act_index=int(entry.get("call") or 0),
                     tool_name=tool_name,
-                    arguments=dict(entry.get("arguments") or {}),
+                    arguments=_observer_arguments(entry),
                     receipt=dict(entry.get("result") or {}),
                     images=turn_imgs,
                 )
@@ -681,7 +712,7 @@ class StatelessCodeLoop(Planner):
                     cell_index=int(entry.get("cell") or toolkit.current_cell or 0),
                     act_index=int(entry.get("call") or 0),
                     tool_name=tool_name,
-                    arguments=dict(entry.get("arguments") or {}),
+                    arguments=_observer_arguments(entry),
                     before_images=before_imgs,
                 )
 
@@ -702,7 +733,7 @@ class StatelessCodeLoop(Planner):
                     cell_index=int(entry.get("cell") or toolkit.current_cell or 0),
                     act_index=int(entry.get("call") or 0),
                     tool_name=tool_name,
-                    arguments=dict(entry.get("arguments") or {}),
+                    arguments=_observer_arguments(entry),
                     step_index=int(step_payload.get("step_index") or 0),
                     frames=frames,
                     eef_pos=step_payload.get("eef_pos"),
@@ -775,8 +806,19 @@ class StatelessCodeLoop(Planner):
         total_capacity_fast_retries = 0
         total_timeout_or_other_retries = 0
 
+        plan = None
         try:
+            if continuous:
+                plan = ContinuousPlan(
+                    toolkit,
+                    self.output_dir,
+                    stop_event,
+                    effective_max_cells,
+                    started + self.wall_timeout_s if self.wall_timeout_s else None,
+                )
             for turn in range(1, effective_max_cells + 1):
+                if plan and plan.closed:
+                    break
                 if stop_event.is_set():
                     stop_reason = "cancelled"
                     break
@@ -821,7 +863,26 @@ class StatelessCodeLoop(Planner):
                 context_overflow_retries = 0
                 while True:
                     if toolkit.has_underlying_tool("observe"):
-                        obs_result = toolkit.execute_host_tool("observe", {})
+                        if plan:
+                            boundary, cell_records = plan.snapshot()
+                            cells_executed = len(cell_records)
+                            total_tool_calls = sum(
+                                len(c["calls"]) for c in cell_records
+                            )
+                            obs_result = plan.observation(boundary["version"])
+                            if plan.closed:
+                                abort_episode_early = True
+                                break
+                            if plan.snapshot()[0]["version"] != boundary["version"]:
+                                continue
+                            boundary["output_tokens_used"] = total_output_tokens
+                            state = obs_result.data["state"]
+                            boundary = planner_view(
+                                boundary, cell_records, state.pop("execution", None)
+                            )
+                            state["plan"] = boundary
+                        else:
+                            obs_result = toolkit.execute_host_tool("observe", {})
                         if obs_result.execution_uncertain:
                             execution_certain = False
                         if stop_event.is_set() or (
@@ -892,12 +953,6 @@ class StatelessCodeLoop(Planner):
                         break
 
                     if self.async_observer is not None:
-                        if last_executed_cell is not None:
-                            await_fn = getattr(
-                                self.async_observer, "await_cell_pending", None
-                            )
-                            if callable(await_fn):
-                                await_fn(last_executed_cell, timeout_s=0.6)
                         newly_arrived = [
                             item.to_planner_alert()
                             for item in self.async_observer.consume_pending_anomalies()
@@ -916,6 +971,9 @@ class StatelessCodeLoop(Planner):
                         ):
                             stale_measurements_cutoff = len(measurements)
 
+                    prefix = queue_preface(boundary) if plan else ""
+                    turn_system_prompt = prefix + effective_system_prompt
+
                     def _assemble_user_text() -> tuple[str, int]:
                         nonlocal compaction_start_idx
                         target_budget = self._compaction_target_tokens(
@@ -930,7 +988,7 @@ class StatelessCodeLoop(Planner):
                             namespace_epoch=toolkit.namespace_epoch,
                             cell_records=cell_records,
                             observer_alerts=active_observer_alerts or None,
-                            system_prompt=effective_system_prompt,
+                            system_prompt=turn_system_prompt,
                             image_count=len(turn_images),
                             target_input_tokens=target_budget,
                             full_feedback_layout=self.full_feedback_layout,
@@ -949,7 +1007,7 @@ class StatelessCodeLoop(Planner):
                     try:
                         estimated_tokens = check_input_budget(
                             self.max_input_tokens,
-                            effective_system_prompt,
+                            turn_system_prompt,
                             user_text,
                             *(img.label for img in turn_images),
                         )
@@ -1004,7 +1062,7 @@ class StatelessCodeLoop(Planner):
                             try:
                                 estimated_tokens = check_input_budget(
                                     self.max_input_tokens,
-                                    effective_system_prompt,
+                                    turn_system_prompt,
                                     user_text,
                                     *(img.label for img in turn_images),
                                 )
@@ -1066,7 +1124,7 @@ class StatelessCodeLoop(Planner):
                             turn_result = self.backend.submit_turn(
                                 turn=turn,
                                 next_cell_index=cells_executed + 1,
-                                system_prompt=effective_system_prompt,
+                                system_prompt=turn_system_prompt,
                                 user_text=user_text,
                                 images=turn_images,
                                 timeout_s=attempt_timeout_s,
@@ -1467,6 +1525,37 @@ class StatelessCodeLoop(Planner):
                     break
 
                 code = turn_result.code
+                if plan:
+                    update = plan.submit(
+                        boundary["version"],
+                        turn,
+                        code,
+                        progress=boundary.get("progress"),
+                    )
+                    transcript_messages.append(
+                        {
+                            "role": "assistant",
+                            "turn": turn,
+                            "code": code,
+                            "plan_update": update,
+                        }
+                    )
+                    self._write_turn_artifact(
+                        turn=turn,
+                        payload={
+                            "planner_turn": turn,
+                            "request_text": user_text,
+                            "images": turn_image_records,
+                            "code": code,
+                            "usage": turn_usage,
+                            **observability_fields,
+                            "plan_update": update,
+                            "plan_before": boundary,
+                            "system_prompt_prefix": prefix,
+                            "elapsed_s": time.monotonic() - turn_started,
+                        },
+                    )
+                    continue
                 self.dashboard_events.emit(
                     TranscriptEvent(
                         {"type": "tool_call", "tool": "python", "args": {"code": code}}
@@ -1702,6 +1791,8 @@ class StatelessCodeLoop(Planner):
                     break
             else:
                 if stop_reason is None:
+                    if plan:
+                        plan.complete_budget()
                     stop_reason = "cell_budget"
         except KeyboardInterrupt:
             stop_reason = "cancelled"
@@ -1716,6 +1807,20 @@ class StatelessCodeLoop(Planner):
                 stop_reason = "host_error"
                 logger.exception("Stateless code loop failed")
         finally:
+            if plan:
+                plan.close()
+                cells_executed = len(plan.history)
+                total_tool_calls = sum(len(c["calls"]) for c in plan.history)
+                if plan.error:
+                    execution_certain = False
+                    stop_reason = "host_error"
+                    error = plan.error
+                    logger.error("Continuous executor stopped: %s", error)
+                elif plan.verdict:
+                    finish_result = plan.verdict
+                    stop_reason = str(finish_result.get("stop_reason") or "finish")
+                elif not stop_reason:
+                    stop_reason = "cell_budget"
             watcher_done.set()
             if watcher_thread is not None:
                 watcher_thread.join(timeout=1.0)
@@ -1771,6 +1876,7 @@ class StatelessCodeLoop(Planner):
                 "stop_reason": stop_reason,
                 "stop_info": stop_info,
                 "stop_detail": stop_detail,
+                "continuous_planner": continuous,
                 "cells": cells_executed,
                 "turns": turns_used,
                 "calls": total_tool_calls,

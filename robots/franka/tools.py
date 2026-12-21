@@ -150,8 +150,24 @@ def dump_state(
     elapsed_s: float | None,
 ) -> StepRecord:
     """Capture robot state and synchronized camera artifacts in ``EnvState``."""
-    observation = primitives.env.get_observation()
-    robot_state = primitives.env.get_robot_state()
+    reuse_id = None
+    if (command or {}).get("action") == "locate_move_target":
+        previous = state.get()
+        reuse_id = previous.state.get("edge_frame")
+    if reuse_id is not None:
+        observation = primitives.env.get_observation(reuse_id=reuse_id)
+        if "reused" in observation:
+            return previous
+    else:
+        observation = primitives.env.get_observation()
+    if "edge_frame" in observation:
+        robot_state = {
+            **observation["paired_state"],
+            "edge_frame": observation["edge_frame"],
+            "edge_depths": observation["edge_depths"],
+        }
+    else:
+        robot_state = primitives.env.get_robot_state()
     metadata = primitives.env.get_camera_meta()
     with state.record_step(
         state=robot_state,

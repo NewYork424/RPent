@@ -71,11 +71,27 @@ class FrankaEnvClient(BaseEnvClient):
                 robot_state["wrapped_state_vector"] = self._last_states
         return robot_state
 
-    def get_observation(self) -> dict[str, Any]:
+    def edge_call(self, method, frame_id, **kwargs):
+        return self._client.call(
+            method,
+            kwargs={"frame_id": frame_id, **kwargs},
+            timeout_s=self._TIMEOUT_S["default"],
+        )
+
+    def get_observation(self, *, reuse_id=None) -> dict[str, Any]:
         observation = self._client.call(
-            "env.get_observation", timeout_s=self._TIMEOUT_S["default"]
+            "env.get_observation",
+            **({"kwargs": {"reuse_id": reuse_id}} if reuse_id is not None else {}),
+            timeout_s=self._TIMEOUT_S["default"],
         )
         with self._last_obs_lock:
+            if "reused" in observation:
+                if (
+                    observation["reused"] != reuse_id
+                    or self.last_obs.get("edge_frame") != reuse_id
+                ):
+                    raise RuntimeError("Mismatched edge frame")
+                return observation
             if "states" not in observation and self._last_states is not None:
                 observation["states"] = self._last_states
             if observation.get("states") is not None:
@@ -89,9 +105,25 @@ class FrankaEnvClient(BaseEnvClient):
             timeout_s=self._TIMEOUT_S["default"],
         )
 
+    def interrupt_motion(self, motion_id: int):
+        """Request a stop only for the trajectory seen by this planner turn."""
+        if type(motion_id) is not int or motion_id <= 0:
+            raise ValueError("Missing motion id")
+        return self._client.call(
+            "env.abort_motion", kwargs={"motion_id": motion_id}, timeout_s=5.0
+        )
+
     def abort_motion(self) -> dict[str, Any]:
         """Request immediate soft stop of any running motion primitive."""
         return self._client.call("env.abort_motion", timeout_s=5.0)
+
+    def planner_frame(self, *, tracking=False) -> dict[str, Any]:
+        """Read live RGB and TCP without replacing the RGB-D grounding cache."""
+        return self._client.call(
+            "env.get_live_frames",
+            kwargs={"planner_frame": True, "tracking": tracking},
+            timeout_s=10.0,
+        )
 
     def get_live_frames(self) -> dict[str, Any]:
         """Fetch latest camera frames without waiting for active motion lock."""

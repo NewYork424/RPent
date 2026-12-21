@@ -208,10 +208,11 @@ def _compact_act_payload(event: Any) -> dict[str, Any]:
                 "(primary and wrist) still show target_query present/reachable "
                 "(not displaced onto empty table)"
             )
-    if _is_open_retreat(event.tool_name, event.arguments):
+    if _prompt_open_retreat(event.tool_name, event.arguments):
         payload["retreat_note"] = (
-            "Intentional upward OPEN retreat after release; object staying behind "
-            "is expected—do NOT flag empty gripper or target disappearance."
+            "Intentional upward OPEN retreat; object staying behind "
+            "is expected—do NOT flag empty gripper or target disappearance. "
+            "Still flag collisions, obstructions, jams and external interference."
         )
     elif (
         event.mode == "post_act"
@@ -446,7 +447,7 @@ def _is_descent_move_delta(
         return False
     if intent[0] != "OPEN" and not (allow_hold and intent[0] == "CLOSE/HOLD"):
         return False
-    dxyz = arguments.get("dxyz")
+    dxyz = arguments.get("dxyz", arguments.get("delta_xyz"))
     if (
         isinstance(dxyz, Sequence)
         and not isinstance(dxyz, (str, bytes))
@@ -466,6 +467,23 @@ def _is_open_descent_approach(
 ) -> bool:
     """Return True for OPEN-gripper ``move_delta`` approach/descent (non-retreat)."""
     return _is_descent_move_delta(tool_name, arguments, allow_hold=False)
+
+
+def _prompt_open_retreat(tool_name: str, arguments: Mapping[str, Any]) -> bool:
+    """Keep measured open retreats monitored, even when the grasp is empty."""
+    if _is_open_retreat(tool_name, arguments):
+        return True
+    if tool_name != "move_delta" or "measured_position_register" not in arguments:
+        return False
+    delta = arguments.get("delta_xyz")
+    if not isinstance(delta, (list, tuple)) or len(delta) != 3:
+        return False
+    if not all(type(v) in (float, int) and math.isfinite(v) for v in delta):
+        return False
+    # Only classify straight upward retreats. Do not change the polling gate.
+    return delta[0] == delta[1] == 0 and _is_open_retreat(
+        tool_name, {**arguments, "dxyz": delta}
+    )
 
 
 def _is_open_retreat(tool_name: str, arguments: Mapping[str, Any] | None) -> bool:
@@ -723,7 +741,6 @@ def build_mid_act_user_message(
     use_frame_refs: bool = False,
 ) -> list[dict[str, Any]]:
     """Build the multimodal user message for an IN-PROGRESS mid-ACT check (<=4 images)."""
-    step_index = event.receipt.get("step_index")
     telemetry = event.receipt.get("telemetry")
     args_json = json.dumps(
         _compact_value(event.arguments), ensure_ascii=False, default=str
@@ -732,11 +749,8 @@ def build_mid_act_user_message(
     has_anchor = any(
         img.meta.get("approach_anchor") is True for img in event.reference_images
     )
-    header_lines = [
-        f"IN-PROGRESS mid-ACT snapshot at step_index={step_index} of "
-        f"{event.tool_name}({args_json})."
-    ]
-    is_retreat = _is_open_retreat(event.tool_name, event.arguments)
+    header_lines = [f"IN-PROGRESS mid-ACT snapshot of {event.tool_name}({args_json})."]
+    is_retreat = _prompt_open_retreat(event.tool_name, event.arguments)
     if gripper_intent is not None:
         intent_label, intent_desc = gripper_intent
         header_lines.append(f"commanded_gripper: {intent_label} ({intent_desc})")
@@ -744,7 +758,8 @@ def build_mid_act_user_message(
             if is_retreat:
                 header_lines.append(
                     "INTENTIONAL OPEN RETREAT (dz > 0): object staying behind is "
-                    "expected—do NOT flag empty gripper or target disappearance."
+                    "expected—do NOT flag empty gripper or target disappearance. "
+                    "Still flag collisions, obstructions, jams and external interference."
                 )
             else:
                 header_lines.append(
@@ -777,8 +792,6 @@ def build_mid_act_user_message(
         "phase": "mid_act_in_progress",
         "cell_index": event.cell_index,
         "act_index": event.act_index,
-        "step_index": step_index,
-        "control_steps": event.receipt.get("control_steps"),
         "tool": event.tool_name,
         "arguments": _compact_value(event.arguments),
         **({"target_query": event.target_query} if event.target_query else {}),
@@ -787,7 +800,6 @@ def build_mid_act_user_message(
             if gripper_intent is not None
             else {}
         ),
-        "telemetry": _compact_value(telemetry) if telemetry is not None else {},
         "cell_code_excerpt": event.cell_code[:300],
     }
     payload_text = json.dumps(payload, ensure_ascii=False, default=str)
@@ -804,6 +816,18 @@ def build_mid_act_user_message(
             jpeg_quality=jpeg_quality,
             use_frame_refs=use_frame_refs,
         )
+    )
+    # Keep the ACT context and reference images reusable across snapshots.
+    step = {
+        "step_index": event.receipt.get("step_index"),
+        "control_steps": event.receipt.get("control_steps"),
+        "telemetry": _compact_value(telemetry) if telemetry is not None else {},
+    }
+    user_content.append(
+        {
+            "type": "text",
+            "text": "\n" + json.dumps(step, ensure_ascii=False, default=str) + "\n",
+        }
     )
     user_content.extend(
         encode_observer_image_parts(

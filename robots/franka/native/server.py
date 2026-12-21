@@ -113,6 +113,11 @@ def load_config(
 class NativeFacade(FrankaEnvFacade):
     """Expose native devices through the Franka environment RPC contract."""
 
+    def abort_motion(self, *, motion_id=None):
+        if motion_id is not None:
+            return self._backend.request_planner_stop(motion_id)
+        return super().abort_motion()
+
     def _dispatch_nosession(self, method, args, kwargs):
         # Motion owns the ordinary RPC write lock. These two calls only touch
         # the camera lock or the cancellation event and must remain independent.

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -133,6 +134,7 @@ def localize(
     *,
     step: int = -1,
     arm: str | None = None,
+    project=None,
 ) -> np.ndarray:
     """Return a grounded point in the current robot's motion frame."""
     camera = anchor["camera"]
@@ -148,9 +150,12 @@ def localize(
     )
     if camera not in cameras:
         raise ValueError(f"unsupported projection camera {camera!r} for {robot}")
-    path = state.artifact_path(f"{cameras[camera]}.png", step=step)
+    name = f"{cameras[camera]}.png"
     query = anchor["phrase"]
-    image = path.read_bytes()
+    if robot == "franka" and hasattr(state, "load_bytes"):
+        image = state.load_bytes(name, step=step)
+    else:
+        image = state.artifact_path(name, step=step).read_bytes()
     from rpent.tools.toolkit import ToolCancelled
 
     try:
@@ -169,7 +174,7 @@ def localize(
         raise GroundingError(
             "point selector returned invalid pixel coordinates"
         ) from exc
-    with Image.open(path) as image:
+    with Image.open(io.BytesIO(image)) as image:
         width, height = image.size
         if not (0 <= col < width and 0 <= row < height):
             raise GroundingError("grounding pixel outside source image")
@@ -177,7 +182,24 @@ def localize(
     if robot == "franka":
         from robots.franka.perception import back_project
 
-        result = back_project(camera=camera, **kwargs).to_dict()
+        if project is None:
+            result = back_project(camera=camera, **kwargs).to_dict()
+        else:
+            from robots.franka.perception import (
+                _save_selected_pixel_overlay,
+                load_camera_meta,
+            )
+
+            result = project(camera=camera, row=int(row), col=int(col))
+            _save_selected_pixel_overlay(
+                state=state,
+                step_idx=step,
+                meta=load_camera_meta(state=state, step=step),
+                camera_alias=camera,
+                row=int(row),
+                col=int(col),
+                projection=result,
+            )
         if result.get("error"):
             raise GroundingError(result["error"])
         return _grounded_vector(result.get("point_base"))

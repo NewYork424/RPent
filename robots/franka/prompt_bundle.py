@@ -20,7 +20,11 @@ from collections.abc import Mapping
 
 from robots.franka.prompts import system as system_parts
 from robots.franka.prompts import user as user_parts
-from rpent.prompt.stateless_code import STATELESS_RETURN_CONTRACT, StatelessCodePrompt
+from rpent.prompt.stateless_code import (
+    FULL_FEEDBACK_LAYOUT,
+    STATELESS_RETURN_CONTRACT,
+    StatelessCodePrompt,
+)
 from rpent.prompt.utils import Numbered, PromptNode
 
 
@@ -53,6 +57,7 @@ def code_system_prompt(
         available_tools = (variables or {}).get("_stateless_robot_tools") or ()
         has_ground = any(tool.name == "ground" for tool in available_tools)
         return StatelessCodePrompt(
+            full_feedback_layout=FULL_FEEDBACK_LAYOUT,
             runtime_rules="Read the current observation and data.state() before acting. Use only the listed tools. Keep motions bounded, inspect measured pose and images after motion, and express motion deltas in the robot base frame. Stop immediately if state, camera images or motion feedback disagree. Respect controller faults and operator stops.",
             persistence_and_budget="max_cells limits decisions for the whole task. max_act_calls and timeout_s apply to each cell. Physical actions already issued are not rolled back if a cell fails or times out. Read the latest measured state before replanning and never automatically replay the cell. Finish successfully when current images and measured robot state confirm the requested physical outcome. If safe progress is impossible, finish with stuck and explain the observation. Never infer success solely from a completed command.",
             sections={

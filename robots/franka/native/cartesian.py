@@ -24,6 +24,8 @@ from typing import Any
 
 import numpy as np
 
+from rpent import experiment_metrics as metrics
+
 START_HOLD_MS = 20
 DEFAULT_DURATION_S = 5.0
 DEFAULT_STATIONARY_TIMEOUT_S = 2.0
@@ -157,6 +159,10 @@ def run_native(
                         idle_mode,
                         timeout_s=DEFAULT_STATIONARY_TIMEOUT_S,
                     )
+                    if metrics.path:
+                        metrics.log(
+                            "stationary", seq=getattr(metrics.local, "seq", None)
+                        )
             except Exception as stop_error:
                 if isinstance(cause, ObserverStop):
                     raise RuntimeError(
@@ -243,7 +249,11 @@ def move_cartesian(
 
     trace = MotionTrace(motion_log, arm._robot.fci_hostname)
 
+    samples = []
+
     def checked_state(raw):
+        if metrics.path and len(samples) < 4096:
+            samples.append(raw)
         trace.observe(raw)
         check(raw)
 
@@ -258,3 +268,17 @@ def move_cartesian(
         return result
     finally:
         trace.close()
+        if metrics.path and samples:
+            try:
+                xyz = np.array([s.O_T_EE.matrix[:3, 3] for s in samples])
+                metrics.log(
+                    "travel",
+                    seq=getattr(metrics.local, "seq", None),
+                    samples=len(samples),
+                    ee_path_m=float(np.linalg.norm(np.diff(xyz, axis=0), axis=1).sum()),
+                    sample_s=(samples[-1].time.to_msec() - samples[0].time.to_msec())
+                    / 1000,
+                    capped=len(samples) == 4096,
+                )
+            except Exception:
+                metrics.log("missing_travel", seq=getattr(metrics.local, "seq", None))

@@ -33,6 +33,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from rpent import experiment_metrics as metrics
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.planner.base import CODEX_SANDBOX_CHOICES, REASONING_EFFORTS
 from rpent.planner.capabilities import (
@@ -2189,10 +2190,19 @@ class ApiStatelessBackend:
                 attempt_settings = model_settings.copy()
                 attempt_settings["timeout"] = min(remaining, timeout_s)
 
-                response = await asyncio.wait_for(
-                    active_model.request(messages, attempt_settings, request_params),
-                    timeout=remaining,
-                )
+                with metrics.request(
+                    "planner",
+                    turn=turn,
+                    attempt=attempt,
+                    frame=getattr(metrics, "planner_frame", metrics.last_full),
+                ) as measured:
+                    response = await asyncio.wait_for(
+                        active_model.request(
+                            messages, attempt_settings, request_params
+                        ),
+                        timeout=remaining,
+                    )
+                    measured.append(response)
                 requests += 1
                 usage = getattr(response, "usage", None)
                 if usage is not None:

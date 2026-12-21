@@ -190,6 +190,7 @@ def test_physical_franka_prompt_has_measured_success_contract():
     prompt = render_stateless_code_prompt(
         code_system_prompt(variables), variables=variables
     )
+    assert "full_feedback.history_first.v1" in prompt
     no_ground = {**variables, "_stateless_robot_tools": []}
     fixed = render_stateless_code_prompt(
         code_system_prompt(no_ground), variables=no_ground

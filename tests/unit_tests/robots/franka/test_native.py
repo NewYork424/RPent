@@ -103,11 +103,17 @@ def test_native_tcp_roundtrip_and_workspace():
 
     def move(cmd, duration, *, holding=False):
         commands.append(cmd)
+        start, goal = env.get_robot_state()["raw_base_state"]["active_translation"]
+        np.testing.assert_allclose(start, expected, atol=1e-10)
+        np.testing.assert_allclose(
+            goal, expected + [0.1 if len(commands) == 2 else 0, 0, 0], atol=1e-10
+        )
         raw.O_T_EE.matrix = cmd.copy()
         return raw
 
     env.arm.move_ee_motion = move
     env.rotate_delta([0, 0, 0.3])
+    assert "active_translation" not in env.get_robot_state()["raw_base_state"]
     np.testing.assert_allclose(
         env.get_robot_state()["raw_base_state"]["tcp_pose"][:3], expected, atol=1e-10
     )
@@ -139,6 +145,7 @@ def test_gripper_waits_for_its_echo(opening, obj, success):
     env.gripper.checked_status = lambda: next(statuses)
     result = env.set_gripper(open=opening)
     assert result["ok"] is success
+    assert result["target_reached"] is success
     assert result["gripper"]["position_echo"] == target
     assert env.gripper.calls == [target]
 
@@ -831,3 +838,83 @@ def test_decoupled_vel_acc_jerk_and_holding_dynamics():
     cartesian.move_cartesian(arm, target, 5.0, lambda _: None, holding=True)
     hold_vel, hold_acc, hold_jerk = captured[0]
     assert hold_vel < empty_vel and hold_acc < empty_acc and hold_jerk < empty_jerk
+
+
+def test_planner_does_not_wait_for_serial_feedback():
+    env = backend()
+    env.get_robot_state()
+    started, release = Event(), Event()
+
+    def wait(target):
+        started.set()
+        assert release.wait(3)
+        return {"gOBJ": 2}
+
+    env._wait_gripper = wait
+    with ThreadPoolExecutor(3) as pool:
+        action = pool.submit(env.set_gripper, open=False)
+        try:
+            assert started.wait(1)
+            measured = pool.submit(env.get_robot_state)
+            snap = pool.submit(env.get_robot_state, planner=True).result(timeout=1)[
+                "raw_base_state"
+            ]
+            assert snap["gripper_feedback_pending"] and snap["gripper_open"] is None
+            assert snap["last_gripper_sample"]["position_echo"] == 0
+            assert not measured.done() and not action.done()
+        finally:
+            release.set()
+        assert action.result()["object_detected"]
+        assert measured.result()["raw_base_state"]["gripper"]["position_echo"] == 255
+
+
+def test_external_load_diagnostics():
+    from robots.franka.native.fault_trace import _contact
+
+    raw = SimpleNamespace(
+        K_F_ext_hat_K=np.arange(6).reshape(6, 1), tau_ext_hat_filtered=[-1] * 7
+    )
+    assert _contact(raw) == {
+        "K_F_ext_hat_K": list(range(6)),
+        "tau_ext_hat_filtered": [-1] * 7,
+    }
+
+
+def test_targeted_interrupt_id_and_replay():
+    env = backend()
+    facade = NativeFacade(env)
+    started, release = Event(), Event()
+
+    def moving(*_, holding=False):
+        started.set()
+        assert release.wait(2)
+        assert env.arm.observer_stop_requested()
+        raise ObserverStop()
+
+    env.arm.move_ee_motion = moving
+
+    def stop(mid):
+        return facade._dispatch("env.abort_motion", (), {"motion_id": mid})["ok"]
+
+    with ThreadPoolExecutor(2) as pool:
+        task = pool.submit(env.move_delta, [0.1, 0, 0])
+        try:
+            assert started.wait(1)
+            mid = env.get_robot_state(planner=True)["raw_base_state"]["motion_id"]
+            assert not stop(mid - 1) and not env.arm.observer_stop_requested()
+            assert stop(mid) and not stop(mid)
+        finally:
+            release.set()
+        result = task.result(2)
+    assert result["stationary"] and result["motion_id"] == mid
+    assert not stop(mid)
+    assert not env.move_delta([0.1, 0, 0])["motion_attempted"]
+    assert not env.move_pose([0.1, 0, 0.15])["motion_attempted"]
+
+    def different(matrix, *_, holding=False):
+        assert not stop(mid)
+        assert not env.arm.observer_stop_requested()
+        return env.arm._robot.state
+
+    env.arm.move_ee_motion = different
+    assert env.move_delta([0, 0.01, 0])["command_completed"]
