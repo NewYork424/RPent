@@ -318,6 +318,10 @@ class LentoLiberoToolkit(Toolkit):
             self._control_steps = int(initial_obs.control_steps)
         self._refs.capture(initial_obs)
         self._last_observed_id = initial_obs.observation_id
+        if self._dashboard_events.enabled:
+            self._record_boundary_step(
+                action_name=None, result_payload={}, elapsed_s=0.0
+            )
 
         # Warm up and populate the initial semantic map once when enabled
         # (matches Lento startup sequence).
@@ -611,7 +615,7 @@ class LentoLiberoToolkit(Toolkit):
     def _record_boundary_step(
         self,
         *,
-        action_name: str,
+        action_name: str | None,
         result_payload: dict[str, Any],
         elapsed_s: float,
     ) -> None:
@@ -627,12 +631,19 @@ class LentoLiberoToolkit(Toolkit):
                 },
                 terminated=bool(self._primitives.env.terminated or self._solved),
                 truncated=bool(self._primitives.env.truncated),
-                command={"action": action_name},
+                command={"action": action_name} if action_name else None,
                 result=result_payload,
                 elapsed_s=round(elapsed_s, 4),
                 extras={"task_language": self._task_language},
             ):
-                pass
+                if self._dashboard_events.enabled:
+                    metadata, images = obs.observe_images()
+                    for meta, png in zip(metadata, images, strict=True):
+                        self._state.save(f"{meta['camera']}.png", png)
+            if self._dashboard_events.enabled:
+                record = self._state.latest_record()
+                if record is not None:
+                    self._publish_step(record)
         except Exception as exc:
             logger.warning("failed to record Lento step %s: %s", action_name, exc)
 

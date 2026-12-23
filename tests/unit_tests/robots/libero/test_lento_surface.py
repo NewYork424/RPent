@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import threading
 from pathlib import Path
@@ -39,7 +40,9 @@ from robots.libero.lento.observation import (
 )
 from robots.libero.lento.prompts import code_system_prompt
 from robots.libero.lento.surface import LentoLiberoToolkit
+from robots.libero.robot_spec import _resolve_dashboard
 from rpent.dashboard.events import NullDashboardEventSink
+from rpent.dashboard.state import DashboardState
 from rpent.inference.transport import RoleRpcTransport
 from rpent.prompt.utils import format_prompt
 from rpent.utils import templates
@@ -589,6 +592,47 @@ def test_move_delta_translation_and_rotation_vector_and_pitch_yaw(tmp_path):
 # ---------------------------------------------------------------------------
 # 6. set_gripper, finish, and terminal semantics
 # ---------------------------------------------------------------------------
+
+
+def test_dashboard_publishes_initial_cameras_and_one_step_per_motion(tmp_path):
+    dashboard = DashboardState(
+        output_dir=tmp_path,
+        dashboard_spec=_resolve_dashboard(
+            argparse.Namespace(code_api="lento", map=False)
+        ),
+    )
+    env = FakeLiberoEnv(image_size=16)
+    tk = LentoLiberoToolkit(
+        runtime_kwargs={"env": env},
+        dashboard_events=dashboard,
+        pointing_mode="pixel",
+        image_size=16,
+        state_output_dir=tmp_path / "state",
+    )
+    initial = dashboard.session_detail()
+    assert initial["timeline"] == []
+    assert initial["frame_available"] == {"agentview": True, "wrist": True}
+    for camera in initial["frame_available"]:
+        with Image.open(io.BytesIO(dashboard.frame(camera))) as frame:
+            assert frame.size == (16, 16)
+            frame.verify()
+
+    tk.execute_tool("observe", {})
+    tk.execute_tool("set_gripper", {"gripper": 1.0})
+    after = dashboard.session_detail()
+    assert after["frame_idx"] == initial["frame_idx"] + 1
+    assert [step["action"] for step in after["timeline"]] == ["set_gripper"]
+    assert after["timeline"][0]["step"] == after["frame_idx"]
+    assert len(env.actions) == 5
+
+
+def test_no_dashboard_keeps_original_step_numbers_and_skips_png_artifacts(tmp_path):
+    tk, _ = _make_toolkit(tmp_path)
+    assert tk.state.latest_record() is None
+    tk.execute_tool("set_gripper", {"gripper": 1.0})
+    record = tk.state.latest_record()
+    assert record.step_idx == 0
+    assert not any(name.endswith(".png") for name in record.artifacts)
 
 
 def test_set_gripper_finish_and_terminal_semantics(tmp_path):
