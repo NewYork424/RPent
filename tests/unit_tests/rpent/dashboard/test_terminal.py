@@ -267,3 +267,30 @@ def test_commands_reject_disconnected_writes(backend):
     session.error = "disconnected"
     with pytest.raises(ValueError, match="disconnected"):
         session.send("/start 1")
+
+
+def test_stream_uses_backend_snapshot_without_repolling(backend, monkeypatch):
+    state, session = backend
+    start(state, session)
+    requests = []
+    get = session.get
+
+    def logged(path, **params):
+        requests.append(path)
+        return get(path, **params)
+
+    monkeypatch.setattr(session, "get", logged)
+    state.set_planner_activity("idle")
+    session.snapshots.append(state.snapshot())
+    session.tick()
+    assert session.state["interaction"]["planner_activity"] == "idle"
+    assert not requests
+    state.emit(TranscriptEvent({"type": "text", "text": "new"}))
+    session.snapshots.append(state.snapshot())
+    session.tick()
+    assert requests == ["/api/session/transcript"]
+    state.on_step(StepRecord(1, {}, command={"action": "inspect"}))
+    session.snapshots.append(state.snapshot())
+    session.tick()
+    assert requests[-1] == "/api/session/state"
+    assert len(session.timeline) == 1

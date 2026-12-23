@@ -111,7 +111,7 @@ class Controls:
                     "verdict": ["success", "failure", "continue"],
                 }.get(kind, [])
                 if op["active"] and op["exploration"] and kind != "reset":
-                    options.extend(["success", "failure", "abort"])
+                    options.extend(["failure", "abort"])
                 result.update(dict.fromkeys(options, "Operator reply"))
         return result
 
@@ -211,13 +211,13 @@ class Controls:
 
     def task_text(self):
         session = self.session
-        return next(
+        return (session.state.get("current_task") or {}).get("label") or next(
             (
                 e["text"]
                 for e in session.events
                 if e.get("type") == "initial_prompt" and e.get("text")
             ),
-            (session.state.get("current_task") or {}).get("label", ""),
+            "",
         )
 
     def model(self):

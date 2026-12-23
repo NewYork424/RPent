@@ -34,6 +34,9 @@ class Client:
         self.interactive = interactive
         self.http = httpx.Client(base_url=url.rstrip("/"), timeout=3, trust_env=False)
         self.changed = threading.Event()
+        # SSE delivers complete state projections. Coalesce bursts without losing
+        # transcript or timeline entries, which have their own server cursors.
+        self.snapshots = deque(maxlen=1)
         self.closed = threading.Event()
         self.timeline = []
         self.events = []
@@ -71,16 +74,24 @@ class Client:
                         if self.closed.is_set():
                             return
                         if line.startswith("data:"):
-                            self.changed.set()
-            except (httpx.HTTPError, RuntimeError):
+                            self.snapshots.append(json.loads(line[5:]))
+            except (httpx.HTTPError, RuntimeError, ValueError):
                 self.changed.set()
             self.closed.wait(1)
 
-    def refresh(self) -> None:
+    def refresh(self, snapshot: dict | None = None) -> None:
         """Apply an incremental update, resetting both cursors on task changes."""
-        self.changed.clear()
         self.last_poll = time.monotonic()
-        state = self.get("/api/session/state", timeline_since=len(self.timeline))
+        if snapshot is None:
+            self.changed.clear()
+            self.snapshots.clear()
+            state = self.get("/api/session/state", timeline_since=len(self.timeline))
+        elif snapshot["task_generation"] != self.state["task_generation"] or snapshot[
+            "n_steps"
+        ] != len(self.timeline):
+            state = self.get("/api/session/state", timeline_since=len(self.timeline))
+        else:
+            state = snapshot
         reset = bool(self.state) and (
             state["task_generation"] != self.state["task_generation"]
             or state["n_steps"] < len(self.timeline)
@@ -110,7 +121,7 @@ class Client:
             self.config = self.get("/api/session/config")
             self.last_config = time.monotonic()
         events.extend(batch)
-        timeline.extend(state.pop("timeline"))
+        timeline.extend(state.pop("timeline", []))
         self.events = events
         self.timeline = timeline
         self.state = state
@@ -119,12 +130,14 @@ class Client:
 
     def tick(self) -> None:
         """Reconnect after a failed read without resending writes."""
-        if self.changed.is_set() or time.monotonic() - self.last_poll > 3:
-            try:
+        try:
+            if self.changed.is_set() or time.monotonic() - self.last_poll > 3:
                 self.refresh()
-            except httpx.HTTPError as exc:
-                self.error = str(exc)
-                self.rev += 1
+            elif self.snapshots:
+                self.refresh(self.snapshots.pop())
+        except httpx.HTTPError as exc:
+            self.error = str(exc)
+            self.rev += 1
 
     @property
     def cameras(self) -> list[str]:
@@ -273,6 +286,7 @@ def call_states(events, pending="running"):
             if (
                 event.get("is_error")
                 or event.get("error")
+                or r.get("is_error")
                 or r.get("exception")
                 or r.get("error")
                 or r.get("ok") is False
