@@ -485,6 +485,11 @@ def _start_continuation_session(
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["tui"]:
+        from rpent.dashboard.terminal.launch import main as terminal_main
+
+        return terminal_main(sys.argv[2:])
+
     if len(sys.argv) > 1 and sys.argv[1] == "check-inference":
         from rpent.cli.check_inference import main as check_inference_main
 
