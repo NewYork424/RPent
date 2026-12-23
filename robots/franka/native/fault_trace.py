@@ -62,7 +62,11 @@ def _contact(raw):
 def sample(raw: Any) -> dict[str, Any]:
     """Extract feedback channels from a Franky controller sample."""
     acceleration = raw.O_ddP_EE_c
+    velocity = getattr(raw, "O_dP_EE_c", None)
+    pose = getattr(raw, "O_T_EE_c", None)
     return {
+        "command_position_m": list(pose.matrix[:3, 3]) if pose is not None else None,
+        "command_velocity_m_s": list(velocity.linear) if velocity is not None else None,
         **_contact(raw),
         "time_ms": raw.time.to_msec(),
         "q_rad": list(raw.q),

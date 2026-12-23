@@ -761,16 +761,17 @@ def _waypoint_api(target):
 
         @staticmethod
         def CartesianWaypointMotion(points, relative_dynamics_factor):
+            if len(points) == 1:
+                (waypoint,) = points
+                np.testing.assert_array_equal(waypoint[0], np.eye(4))
+                assert waypoint[1:] == ("rel", 150)
+                return ("stop", relative_dynamics_factor)
             first, last = points
             np.testing.assert_array_equal(first[0], np.eye(4))
             assert first[1:] == ("rel", 20)
             np.testing.assert_array_equal(last[0], target)
             assert last[1:] == ("abs", 0)
             return ("move", relative_dynamics_factor)
-
-        @staticmethod
-        def CartesianStopMotion(dyn):
-            return ("stop", dyn)
 
     return FakeFranky
 
@@ -802,9 +803,9 @@ def test_observer_stop_dynamics():
     with pytest.raises(ObserverStop):
         cartesian.move_cartesian(arm, target, 5.0, stop_immediately)
 
-    # Normal motion uses 0.05; observer stop uses crisper >= 0.15 dynamics.
-    assert created_dynamics == [0.05, 0.15]
-    assert moves == [("move", 0.05), ("stop", 0.15)]
+    # The stop must reuse the active dynamics.
+    assert created_dynamics == [0.05]
+    assert moves == [("move", 0.05), ("stop", 0.05)]
 
 
 def test_decoupled_vel_acc_jerk_and_holding_dynamics():
@@ -918,3 +919,290 @@ def test_targeted_interrupt_id_and_replay():
 
     env.arm.move_ee_motion = different
     assert env.move_delta([0, 0.01, 0])["command_completed"]
+
+
+@pytest.mark.parametrize(
+    "second,expected",
+    [
+        ([0.02, 0, 0], True),
+        ([0.06, 0, 0], False),
+        ([-0.02, 0, 0], False),
+        ([0, 0.02, 0], False),
+        ([0.02, 0, -0.001], False),
+        ([1.2, 0, 0], False),
+    ],
+)
+def test_online_extension(second, expected):
+    env = backend()
+    env.otg_enabled = True
+    moving = Event()
+    raw = env.arm._robot.state
+    sent = []
+
+    def move(cmd, duration, *, holding, update):
+        raw.O_T_EE.matrix[0, 3] = 0.03
+        moving.set()
+        for _ in range(250):
+            if env._offer is not None:
+                update(raw, lambda mat: sent.append(mat) is None)
+                break
+            if not expected and not env._extendible:
+                break
+            Event().wait(0.001)
+        raw.O_T_EE.matrix = sent[0] if sent else cmd
+        return raw
+
+    env.arm.move_ee_motion = move
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(env.move_delta, [0.06, 0, 0])
+        assert moving.wait(1)
+        assert not env.extend_translation(2, [0.06, 0, 0], second)["ok"]
+        assert env.extend_translation(1, [0.06, 0, 0], second)["ok"] is expected
+        receipt = result.result(1)
+    assert receipt["target_reached"]
+    assert len(sent) == int(expected)
+    assert receipt["target_tcp_pose"][0] == pytest.approx(0.08 if expected else 0.06)
+    assert not env.extend_translation(1, [0.06, 0, 0], second)["ok"]
+
+
+@pytest.mark.parametrize("dx,expected", [(0.012, True), (0.09, False)])
+def test_anchor_native_redirect(dx, expected):
+    import time
+
+    b = backend()
+    b.otg_enabled = True
+    b.arm.observer_stop_requested = lambda: False
+    tr = SimpleNamespace(
+        origin=np.zeros(3),
+        key="cube",
+        estimate=lambda now: (time.monotonic_ns(), np.array([dx, 0, 0])),
+    )
+    b.anchors = SimpleNamespace(
+        active=tr,
+        error=None,
+        bind=lambda req: tr,
+        release=lambda t: setattr(b.anchors, "active", None),
+    )
+
+    def move(matrix, duration, *, holding, update):
+        raw = b.arm._robot.state
+
+        def redirect(cmd):
+            raw.O_T_EE.matrix[:] = cmd
+            return True
+
+        update(raw, redirect)
+        return raw
+
+    b.arm.move_ee_motion = move
+    result = b.move_pose([0.12, 0, 0.15], anchor={"frame": 1})
+    assert result["ok"] is expected
+    assert b.anchors.active is None
+    if expected:
+        assert result["target_tcp_pose"][0] == pytest.approx(0.132)
+        assert result["anchor"]["verified"]
+    else:
+        assert result["status"] == "anchor_stopped"
+
+
+@pytest.mark.parametrize("fraction", [0.01, 0.95])
+def test_t_queue_preserves_corner_and_appends_pose(fraction):
+    env = backend()
+    env.otg_enabled = env.waypoint_queue = True
+    moving = Event()
+    via = Event()
+    raw = env.arm._robot.state
+    paths = []
+
+    def move(cmd, duration, *, holding, update):
+        raw.O_T_EE.matrix[0, 3] = fraction * 0.06
+        moving.set()
+        for _ in range(1000):
+            update(raw, lambda path: paths.append(path) is None)
+            if len(paths) == 2:
+                raw.O_T_EE.matrix = paths[-1][1]
+                return raw
+            if paths and not via.is_set():
+                raw.O_T_EE.matrix = cmd
+                update(raw, None)
+                via.set()
+            Event().wait(0.001)
+        pytest.fail("Missing continuation")
+
+    env.arm.move_ee_motion = move
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(env.move_delta, [0.06, 0, 0])
+        assert moving.wait(1)
+        first = [0.06, 0, 0]
+        second = [0, 0.01, -0.01]
+        assert not env.extend_translation(
+            2, first, {"tool": "move_delta", "segment": 0, "delta_xyz": second}
+        )["ok"]
+        assert not env.extend_translation(
+            1, first, {"tool": "move_delta", "segment": 0, "delta_xyz": [2, 0, 0]}
+        )["ok"]
+        assert env.extend_translation(
+            1, first, {"tool": "move_delta", "segment": 0, "delta_xyz": second}
+        )["ok"]
+        assert via.wait(1)
+        assert env.extend_translation(
+            1,
+            second,
+            {
+                "tool": "move_pose",
+                "segment": 1,
+                "position_xyz": [0.1, 0.1, 0.2],
+                "target_yaw": 0.15,
+            },
+        )["ok"]
+        receipt = result.result(2)
+    assert np.allclose(paths[0][0][:3, 3], first)
+    assert np.allclose(paths[0][1], paths[1][0])
+    assert np.allclose(receipt["target_tcp_pose"][:3], [0.1, 0.1, 0.2])
+    assert receipt["target_reached"]
+
+
+def test_t_gripper_speed_only():
+    from rpent.stateless.ablation import PROFILES
+
+    env = backend()
+    env.config["gripper_speed_register"] = PROFILES["T"].gripper_speed
+    args = []
+    env.gripper._goto = lambda *a: args.append(a)
+    assert env.set_gripper(open=True)["ok"]
+    assert args == [(0, 64 / 255, 32 / 255)]
+
+
+def test_t_pose_resolver_uses_paired_depth():
+    from robots.franka.stateless import StatelessFrankaToolkit
+
+    def project(method, seq, **args):
+        assert (method, seq, args) == (
+            "edge.track_project",
+            512,
+            {"camera": "agentview", "row": 10, "col": 20},
+        )
+        return {"point_base": [0.25, 0.2, 0.1]}
+
+    env = SimpleNamespace(
+        edge_call=project,
+        planner_frame=lambda tracking: {
+            "tracking_id": 512,
+            "extra_view_images": np.zeros((1, 40, 40, 3), dtype=np.uint8),
+        },
+    )
+    stub = SimpleNamespace(
+        _primitives=SimpleNamespace(env=env),
+        _selector=SimpleNamespace(
+            ground=lambda *a, **kw: SimpleNamespace(found=True, point_xy=(20, 10))
+        ),
+        _grasp_offset=np.array([0.01, 0, 0]),
+    )
+    result = StatelessFrankaToolkit.resolve_waypoint(
+        stub, {"query": "target", "intent": "pregrasp", "offset_xyz": [0, 0, 0.1]}
+    )
+    assert result == pytest.approx([0.26, 0.2, 0.2])
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_stop_samples_until_join_and_propagates_fault(fault):
+    raw = SimpleNamespace(robot_mode="idle", dq=[0] * 7)
+    robot = SimpleNamespace(state=raw, is_in_control=True)
+    moves, samples = [], []
+    robot.move = lambda cmd, asynchronous: moves.append(cmd)
+
+    def join(timeout):
+        if len(moves) == 1:
+            return False
+        assert timeout == 0.01
+        if len(samples) < 3:
+            return False
+        if fault:
+            raise RuntimeError(
+                "cartesian_motion_generator_joint_velocity_discontinuity"
+            )
+        return True
+
+    def check(_):
+        if moves:
+            raise ObserverStop("requested")
+
+    robot.join_motion = join
+    error = RuntimeError if fault else ObserverStop
+    message = (
+        "could not confirm.*joint_velocity_discontinuity" if fault else "requested"
+    )
+    with pytest.raises(error, match=message):
+        run_native(
+            robot,
+            "move",
+            check,
+            "idle",
+            observer_stop_motion=lambda: "stop",
+            sample_stop=samples.append,
+        )
+    assert moves == ["move", "stop"]
+    assert samples == [raw] * 3
+
+
+def test_brake_sampling_failure_still_joins_motion():
+    raw = SimpleNamespace(robot_mode="idle", dq=[0] * 7)
+    robot = SimpleNamespace(state=raw, is_in_control=True)
+    moves, joins = [], []
+    robot.move = lambda cmd, asynchronous: moves.append(cmd)
+
+    def join(timeout=None):
+        joins.append(timeout)
+        return timeout is None
+
+    def check(_):
+        if moves:
+            raise ObserverStop("requested")
+
+    def sample(_):
+        raise OSError("trace unavailable")
+
+    robot.join_motion = join
+    with pytest.raises(ObserverStop, match="requested"):
+        run_native(
+            robot,
+            "move",
+            check,
+            "idle",
+            observer_stop_motion=lambda: "stop",
+            sample_stop=sample,
+        )
+    assert joins == [0.02, 0.01, None]
+
+@pytest.mark.parametrize("speed", [0.085,-0.085,0.0425,-0.0425])
+@pytest.mark.parametrize("target_distance", [0.03,0.001])
+def test_translation_stop(speed,target_distance):
+    from robots.franka.native.cartesian import _translation_stop
+    rotation = Rotation.from_euler('xyz',[3.13,0.046,-1.57]).as_matrix()
+    pose = np.eye(4)
+    pose[:3,:3] = rotation
+    pose[:3,3] = [.54,-.009,.55]
+    raw = SimpleNamespace(O_T_EE_c=SimpleNamespace(matrix=pose),
+        O_dP_EE_c=SimpleNamespace(linear=[0,speed,0]),
+        O_ddP_EE_c=SimpleNamespace(linear=[0,0,0]))
+    goal = pose.copy()
+    goal[1,3] += np.sign(speed)*target_distance
+    stop = _translation_stop(raw,goal,(.39,113.75))
+    assert 0 < (stop[1,3]-pose[1,3])*np.sign(speed) <= target_distance+1e-10
+    np.testing.assert_allclose(stop[[0,2]],pose[[0,2]])
+    np.testing.assert_allclose(stop[:3,:3],rotation)
+    assert _translation_stop(raw,None,(.39,113.75)) is None
+    goal[:3,:3]=np.eye(3)
+    assert _translation_stop(raw,goal,(.39,113.75)) is None
+
+def test_stop_failure_stops_original():
+    raw = SimpleNamespace(robot_mode="idle", dq=[0] * 7)
+    events = []
+    bot = SimpleNamespace(state=raw,is_in_control=True,stop=lambda:events.append('stop'),
+        move=lambda *a,**kw:events.append('move'),join_motion=lambda timeout=None:events.append(timeout))
+    def check(_):
+        if events:raise ObserverStop()
+    def fail():raise ValueError('bad replacement')
+    with pytest.raises(RuntimeError,match='bad replacement'):
+        run_native(bot,1,check,'idle',observer_stop_motion=fail)
+    assert events==['move',.02,'stop',None]

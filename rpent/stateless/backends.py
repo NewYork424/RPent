@@ -2267,6 +2267,14 @@ class ApiStatelessBackend:
                         if assistant_texts
                         else None,
                         elapsed_s=time.monotonic() - started,
+                        metadata=(
+                            {"no_code_reason": "text_only"}
+                            if not tool_calls
+                            and finish_reason in {"stop", None}
+                            and len(response.parts) == 1
+                            and isinstance(response.parts[0], TextPart)
+                            else {}
+                        ),
                     )
 
                 call = tool_calls[0]

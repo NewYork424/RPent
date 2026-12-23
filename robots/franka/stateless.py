@@ -296,7 +296,11 @@ class StatelessFrankaToolkit(FrankaToolkit):
         self._task_requirements = task_requirements or {}
         runtime = dict(runtime_kwargs)
         reference = runtime.pop("reference_image", None)
+        from rpent.stateless.ablation import PROFILES
+
         self._native = runtime["env"].meta.get("backend") == "native_fr3"
+        profile = PROFILES.get(os.getenv("RPENT_ABLATION"))
+        self._state_receipts = bool(self._native and profile and profile.state_receipts)
         self._grasp_offset = vector(
             runtime["env"].meta.get("global_grasp_offset_base_m", [0, 0, 0])
         )
@@ -412,9 +416,40 @@ class StatelessFrankaToolkit(FrankaToolkit):
             return args
         return {**args, "gripper": intent, "measured_position_register": position}
 
+    def get_env_state(self, *, command, result, elapsed_s):
+        measured = result.pop("_endpoint_state", None)
+        if not self._state_receipts or measured is None or result.get("error"):
+            return super().get_env_state(
+                command=command, result=result, elapsed_s=elapsed_s
+            )
+        with self.state.record_step(
+            state={**measured, "state_only": True},
+            command=command,
+            result=result,
+            elapsed_s=elapsed_s,
+        ) as step:
+            pass
+        data = self.state.get(step).to_blob()
+        data.update(images=[], agent_elapsed_s=elapsed_s)
+        return ToolResult(data=data)
+
+    def _visual_record(self):
+        """Acquire a paired frame only when a tool actually needs pixels."""
+        record = self.state.get()
+        if record.state.get("state_only"):
+            record = self._tools_module.dump_state(
+                self._primitives,
+                self.state,
+                command=record.command,
+                result=record.result,
+                elapsed_s=record.elapsed_s,
+            )
+            self._publish_step(record)
+        return record
+
     def snapshot_observation_images(self) -> tuple[list[dict], list[bytes]]:
         """Return cached RGB views for asynchronous action monitoring."""
-        snapshot = view_env_state(state=self.state)
+        snapshot = view_env_state(self._visual_record().step_idx, state=self.state)
         return snapshot.data["images"], snapshot.images
 
     def _turn_state(self, record: StepRecord) -> dict[str, Any]:
@@ -473,6 +508,38 @@ class StatelessFrankaToolkit(FrankaToolkit):
             },
         }
 
+    def resolve_waypoint(self, spec):
+        """Localize an independent queued target using a separate RGB-D snapshot."""
+        target = VisualTarget.model_validate(spec)
+        frame = self._primitives.env.planner_frame(tracking=True)
+        rgb = (
+            frame["main_images"]
+            if target.camera == "wrist"
+            else frame["extra_view_images"][0]
+        )
+        found = self._selector.ground(_encode_rgb_png(rgb), target.query, timeout_s=2)
+        if not found.found or found.point_xy is None:
+            return None
+        x, y = found.point_xy
+        if not (0 <= x < rgb.shape[1] and 0 <= y < rgb.shape[0]):
+            return None
+        result = self._primitives.env.edge_call(
+            "edge.track_project",
+            frame["tracking_id"],
+            camera=target.camera,
+            row=int(y),
+            col=int(x),
+        )
+        if result.get("error") or result.get("point_base") is None:
+            return None
+        xyz = vector(result["point_base"]) + vector(target.offset_xyz)
+        if target.camera == "agentview" and target.intent == "pregrasp":
+            xyz += self._grasp_offset
+        return xyz.tolist()
+
+    def extend_translation(self, motion_id, first, second):
+        return self._primitives.env.extend_translation(motion_id, first, second)
+
     def interrupt_motion(self, motion_id):
         return self._primitives.env.interrupt_motion(motion_id)
 
@@ -506,6 +573,7 @@ class StatelessFrankaToolkit(FrankaToolkit):
             state["execution"] = {
                 "phase": "motion_in_progress",
                 "motion_id": raw.get("motion_id"),
+                **({"tcp_samples": raw["tcp_samples"]} if "tcp_samples" in raw else {}),
                 "start_xyz_m": start.round(4).tolist(),
                 "target_xyz_m": target.round(4).tolist(),
                 "distance_to_target_m": round(
@@ -519,7 +587,11 @@ class StatelessFrankaToolkit(FrankaToolkit):
             }
         elif locating and self._locating:
             state["execution"] = {"phase": "locating_target"}
-        if retry_gripper and not raw.get("gripper_feedback_pending"):
+        if (
+            retry_gripper
+            and not getattr(metrics.local, "speculative", False)
+            and not raw.get("gripper_feedback_pending")
+        ):
             # Match observe() after a failed grasp, once a new observation exists.
             self._gripper_failed = False
         return ToolResult(
@@ -536,7 +608,7 @@ class StatelessFrankaToolkit(FrankaToolkit):
     @tool(readonly=True)
     def observe(self) -> ToolResult:
         """Read the last completed observation with its global and wrist views."""
-        record = self.state.get()
+        record = self._visual_record()
         snapshot = view_env_state(record.step_idx, state=self.state)
         metadata, images = snapshot.data["images"], snapshot.images
         if not images:
@@ -590,12 +662,14 @@ class StatelessFrankaToolkit(FrankaToolkit):
         """Locate a visible point in base metres. Use intent=pregrasp for a grasp target."""
         if not query.strip():
             raise ValueError("ground requires a nonempty query")
-        record = self.state.get()
+        record = self._visual_record()
         step = record.step_idx
         options = {}
+        selected = {}
         if "edge_frame" in record.state:
 
             def project(**kwargs):
+                selected["xy"] = [kwargs["col"], kwargs["row"]]
                 return self._primitives.env.edge_call(
                     "edge.project", record.state["edge_frame"], **kwargs
                 )
@@ -647,6 +721,19 @@ class StatelessFrankaToolkit(FrankaToolkit):
                     decision_time,
                     sample,
                 )
+        if self._locating:
+            self._visual_seed = None
+            from rpent.stateless.ablation import PROFILES
+
+            profile = PROFILES.get(os.getenv("RPENT_ABLATION"))
+            if camera == "agentview" and selected and profile and profile.anchors:
+                self._visual_seed = {
+                    "query": query,
+                    "intent": intent,
+                    "frame": record.state["edge_frame"],
+                    "xy": selected["xy"],
+                    "xyz": xyz.tolist(),
+                }
         offset = (
             self._grasp_offset
             if camera == "agentview" and intent == "pregrasp"
@@ -715,6 +802,7 @@ class StatelessFrankaToolkit(FrankaToolkit):
         if target is not None:
             if self._selector is None:
                 return _not_dispatched("a visual target requires a configured grounder")
+            self._visual_seed = None
             self._locating = True
             try:
                 record = self._tools_module.dump_state(
@@ -742,9 +830,11 @@ class StatelessFrankaToolkit(FrankaToolkit):
         upper = vector(self._workspace["ee_pose_limit_max"][:3])
         if np.any(destination < lower) or np.any(destination > upper):
             return _not_dispatched("target is outside the configured arm workspace")
-        robot_state = self._primitives.env.get_robot_state()
-        pose = tcp_pose(robot_state, "franka")
-        current_rot = Rotation.from_quat(pose[3:])
+        # Native absolute translation uses the live controller pose at dispatch.
+        if not self._state_receipts or target_yaw is not None:
+            robot_state = self._primitives.env.get_robot_state()
+            pose = tcp_pose(robot_state, "franka")
+            current_rot = Rotation.from_quat(pose[3:])
 
         goal_quat: list[float] | None = None
         if quaternion_xyzw is not None:
@@ -764,7 +854,15 @@ class StatelessFrankaToolkit(FrankaToolkit):
         self.raise_if_cancelled()
         if self._native:
             data = self._primitives.env.move_pose(
-                destination.tolist(), quaternion_xyzw=goal_quat
+                destination.tolist(),
+                quaternion_xyzw=goal_quat,
+                **(
+                    {"anchor": self._visual_seed}
+                    if target is not None
+                    and getattr(self, "_visual_seed", None)
+                    and goal_quat is None
+                    else {}
+                ),
             )
             self._primitives._raise_if_aborted(data)
             result = ToolResult(data=data)
@@ -791,7 +889,15 @@ class StatelessFrankaToolkit(FrankaToolkit):
                 result = ToolResult(data=merged)
 
         if target is not None:
-            result.data.update(grounding=grounding, target_xyz=destination.tolist())
+            effective = (
+                result.data.get("target_tcp_pose") if "anchor" in result.data else None
+            )
+            result.data.update(
+                grounding=grounding,
+                target_xyz=list(effective[:3])
+                if effective is not None
+                else destination.tolist(),
+            )
         if result.data.get("ok") is not True:
             result.data.setdefault("error", "Franka did not confirm target arrival")
         return result

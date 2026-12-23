@@ -38,6 +38,18 @@ from robots.franka.native.tool_frames import ee_to_grasp_tcp
 from robots.franka.runtime_config import CONTROL
 
 
+def can_extend(a, b):
+    """Never cut a corner, bypass a contact boundary or repeat a similar displacement."""
+    u, v = np.linalg.norm(a), np.linalg.norm(b)
+    return bool(
+        min(u, v) > 1e-6
+        and a[2] >= 0
+        and b[2] >= 0
+        and min(u, v) / max(u, v) < 0.8 - 1e-6
+        and np.linalg.norm(a / u - b / v) < 1e-6
+    )
+
+
 def pose7(matrix: np.ndarray) -> list[float]:
     """Convert a homogeneous pose to XYZ and an XYZW quaternion."""
     return [
@@ -67,8 +79,14 @@ class NativeBackend:
         self._closed = threading.Event()
         self._motion_fault = None
         self._active_translation = None
+        self.anchors = None
         self._motion_guard = threading.Lock()
         self._motion_id = 0
+        self._offer = None
+        self.waypoint_queue = False
+        self._via = None
+        self._segment = 0
+        self._extendible = False
         self._stopped_goal = None
         self._planner_abort = threading.Event()
         self._abort = threading.Event()
@@ -159,6 +177,150 @@ class NativeBackend:
     def get_camera_meta(self) -> dict[str, Any]:
         """Return the geometry associated with the captured views."""
         return self.cameras.meta
+
+    def extend_translation(self, motion_id, first, second):
+        """Only the owner of the live Franky control session can consume an offer."""
+        ack = {"ok": False, "motion_id": motion_id}
+        queued = self.waypoint_queue and isinstance(second, dict)
+        first = vector(first)
+        if not queued:
+            second = vector(second)
+        done = threading.Event()
+        with self._motion_guard:
+            if (
+                not self._extendible
+                or type(motion_id) is not int
+                or motion_id != self._motion_id
+                or self._offer is not None
+                or self._active_translation is None
+            ):
+                return ack
+            start, target = map(np.array, self._active_translation)
+            if queued:
+                if second.get("segment") != self._segment or self._via is not None:
+                    return ack
+                if not np.allclose(target - start, first, atol=1e-7, rtol=0):
+                    return ack
+            elif not np.allclose(
+                target - start, first, atol=1e-7, rtol=0
+            ) or not can_extend(target - start, second):
+                return ack
+            offer = (second, done, ack)
+            self._offer = offer
+        if queued:
+            # The owner wakes us on acceptance, rejection, or motion teardown.
+            done.wait()
+        elif not done.wait(0.15):
+            with self._motion_guard:
+                if self._offer is offer:
+                    self._offer = None
+        return ack
+
+    def _waypoint_goal(self, raw, goal, packet):
+        """Resolve against the commanded waypoint, never against the moving TCP."""
+        dest = goal.copy()
+        flipped = False
+        if packet["tool"] == "move_delta":
+            dest[:3, 3] += vector(packet["delta_xyz"])
+        elif packet["tool"] == "move_pose":
+            dest[:3, 3] = vector(packet["position_xyz"])
+            quat, yaw = packet.get("quaternion_xyzw"), packet.get("target_yaw")
+            if quat is not None and yaw is not None:
+                raise ValueError("Conflicting orientation")
+            if quat is not None or yaw is not None:
+                start_rot = Rotation.from_matrix(goal[:3, :3])
+                if quat is not None:
+                    q = vector(quat, 4)
+                    if abs(np.linalg.norm(q) - 1) > 0.05:
+                        raise ValueError("Invalid quaternion")
+                    end = Rotation.from_quat(q)
+                else:
+                    if type(yaw) not in (int, float) or not np.isfinite(yaw):
+                        raise ValueError("Invalid target yaw")
+                    end = (
+                        Rotation.from_euler("z", yaw - start_rot.as_euler("xyz")[2])
+                        * start_rot
+                    )
+                wrist, limits = self._wrist_joint_state(raw)
+                end, flipped = canonicalize_parallel_jaw_goal(
+                    start_rot,
+                    end,
+                    wrist_joint_rad=wrist,
+                    wrist_limits_rad=limits,
+                    allow_flip=self._allow_waypoint_flip,
+                    is_within_workspace=self._rotation_within_workspace,
+                )
+                dest[:3, :3] = end.as_matrix()
+        else:
+            raise ValueError("Invalid waypoint type")
+        if self._stopped_goal is not None:
+            previous, delta = self._stopped_goal
+            if np.linalg.norm(previous - dest[:3, 3]) < 0.005 or (
+                delta is not None
+                and packet["tool"] == "move_delta"
+                and np.allclose(packet["delta_xyz"], delta, atol=1e-6, rtol=0)
+            ):
+                raise ValueError("Interrupted goal cannot be replayed as a waypoint")
+        self.check_workspace(
+            dest, check_rotation="quaternion_xyzw" in packet or "target_yaw" in packet
+        )
+        return dest, flipped
+
+    def _update_translation(self, raw, redirect, goal, ee_tcp):
+        if self._via is not None:
+            measured = (np.asarray(raw.O_T_EE.matrix) @ ee_tcp)[:3, 3]
+            if np.linalg.norm(measured - self._via) <= CONTROL["move"]["tolerance_m"]:
+                with self._motion_guard:
+                    self._via = None
+        if self._offer is None:
+            return
+        with self._motion_guard:
+            if self._offer is None:
+                return
+            delta, done, ack = self._offer
+            self._offer = None
+            try:
+                if self.arm.observer_stop_requested() or self._motion_fault is not None:
+                    return
+                start, target = map(np.array, self._active_translation)
+                if isinstance(delta, dict):
+                    pose = delta["tool"] == "move_pose"
+                    try:
+                        next_goal, flipped = self._waypoint_goal(raw, goal, delta)
+                    except (ValueError, KeyError, TypeError, OverflowError):
+                        return
+                    inv = np.linalg.inv(ee_tcp)
+                    if not redirect((goal @ inv, next_goal @ inv)):
+                        return
+                    self._joined_flip = flipped
+                    self._via = target.copy()
+                    self._segment += 1
+                    self._extendible = not pose
+                    goal[:] = next_goal
+                    self._active_translation = (target.tolist(), goal[:3, 3].tolist())
+                    ack.update(
+                        ok=True, segment=self._segment, target=goal[:3, 3].tolist()
+                    )
+                    return
+                step = target - start
+                measured = (np.asarray(raw.O_T_EE.matrix) @ ee_tcp)[:3, 3]
+                fraction = float((measured - start) @ step / (step @ step))
+                if not 0.05 <= fraction <= 0.70:
+                    return
+                next_goal = goal.copy()
+                next_goal[:3, 3] += delta
+                try:
+                    self.check_workspace(next_goal, check_rotation=False)
+                except ValueError:
+                    return
+                if not redirect(next_goal @ np.linalg.inv(ee_tcp)):
+                    return
+                goal[:] = next_goal
+                self._extendible = False
+                self._active_translation = (start.tolist(), goal[:3, 3].tolist())
+                ack.update(ok=True, fraction=fraction, target=goal[:3, 3].tolist())
+            finally:
+                done.set()
 
     def request_planner_stop(self, motion_id):
         """Atomically bind a planner stop to the currently executing trajectory."""
@@ -318,12 +480,14 @@ class NativeBackend:
         quaternion_xyzw: Sequence[float] | None = None,
         *,
         allow_symmetry_flip: bool | None = None,
+        anchor=None,
     ) -> dict[str, Any]:
         """Move the active TCP to an absolute base-frame position and optional orientation."""
         return self._move(
             [0, 0, 0],
             [0, 0, 0],
             target_xyz=position_xyz,
+            anchor=anchor,
             target_quaternion_xyzw=quaternion_xyzw,
             allow_symmetry_flip=allow_symmetry_flip,
         )
@@ -333,6 +497,7 @@ class NativeBackend:
         delta_xyz,
         delta_rpy,
         *,
+        anchor=None,
         target_xyz: Sequence[float] | None = None,
         target_quaternion_xyzw: Sequence[float] | None = None,
         allow_symmetry_flip: bool | None = None,
@@ -407,19 +572,72 @@ class NativeBackend:
                         "error": "Repeated interrupted displacement or endpoint within 5 mm. Reobserve and replan.",
                     }
             ee_cmd = goal @ np.linalg.inv(ee_tcp)
+            follow = None
+            if anchor is not None:
+                from .anchors import Follow
+
+                track = self.anchors.bind(anchor) if self.anchors else None
+                if track is None:
+                    return {
+                        "ok": False,
+                        "motion_attempted": False,
+                        "error": "Expired or invalid anchor. Reobserve.",
+                    }
+                enabled = bool(
+                    getattr(self, "otg_enabled", False)
+                    and not has_rotation
+                    and not holding_object
+                    and not self.config.get("pen_offset_tcp_m")
+                    and self._stopped_goal is None
+                    and min(start[2, 3], goal[2, 3]) - track.origin[2] >= 0.06
+                )
+                follow = Follow(self, track, goal, ee_tcp, enabled)
             with self._motion_guard:
                 self._motion_id += 1
+                self._segment = 0
+                self._joined_flip = False
+                self._allow_waypoint_flip = (
+                    status.get("gOBJ") == 3
+                    and status.get("position", 255) <= 3
+                    and self.config.get("pen_offset_tcp_m") is None
+                )
+                self._via = None
+                self._extendible = bool(
+                    getattr(self, "otg_enabled", False)
+                    and not has_rotation
+                    and target_xyz is None
+                    and (
+                        self.waypoint_queue
+                        or (
+                            self._stopped_goal is None
+                            and self.config.get("pen_offset_tcp_m") is None
+                        )
+                    )
+                )
                 self._active_translation = (start[:3, 3].tolist(), goal[:3, 3].tolist())
             try:
                 stopped = False
                 try:
+                    options = {}
+                    if follow and follow.enabled:
+                        options["update"] = follow
+                    if self._extendible:
+                        options["update"] = lambda raw, redirect: (
+                            self._update_translation(raw, redirect, goal, ee_tcp)
+                        )
                     final = self.arm.move_ee_motion(
-                        ee_cmd, DEFAULT_DURATION_S, holding=holding_object
+                        ee_cmd, DEFAULT_DURATION_S, holding=holding_object, **options
                     )
                 except ObserverStop:
                     stopped = True
                 finally:
+                    if follow:
+                        self.anchors.release(follow.track)
                     with self._motion_guard:
+                        self._extendible = False
+                        if self._offer is not None:
+                            self._offer[1].set()
+                            self._offer = None
                         self._active_translation = None
                         requested = self._planner_abort.is_set()
                         self._planner_abort.clear()
@@ -442,6 +660,14 @@ class NativeBackend:
                         ),
                     }
                 if stopped:
+                    if follow and follow.reason:
+                        return {
+                            "ok": False,
+                            "aborted": True,
+                            "status": "anchor_stopped",
+                            "error": follow.reason,
+                            "anchor": follow.receipt(),
+                        }
                     return {"ok": False, "aborted": True, "status": "aborted"}
             except Exception as exc:
                 self._motion_fault = exc
@@ -459,13 +685,20 @@ class NativeBackend:
                     error <= CONTROL["move"]["tolerance_m"]
                     and angle_error <= CONTROL["rotate"]["tolerance_rad"]
                 ),
-                "symmetry_flipped": bool(symmetry_flipped),
+                "symmetry_flipped": bool(symmetry_flipped or self._joined_flip),
                 "final_error_rad": float(angle_error),
                 "final_error_m": float(error),
                 "start_tcp_pose": pose7(start),
                 "final_tcp_pose": pose7(actual),
                 "target_tcp_pose": pose7(goal),
             }
+            if follow:
+                result["anchor"] = follow.receipt()
+                if follow.enabled and not result["anchor"]["verified"]:
+                    result.update(
+                        ok=False,
+                        error="Unverified visual target. Reobserve before proceeding.",
+                    )
             board = self.config.get("board_z_m")
             if (
                 board is not None

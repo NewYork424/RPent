@@ -27,9 +27,9 @@ import numpy as np
 from rpent import experiment_metrics as metrics
 
 START_HOLD_MS = 20
+STOP_HOLD_MS = 150
 DEFAULT_DURATION_S = 5.0
 DEFAULT_STATIONARY_TIMEOUT_S = 2.0
-OBSERVER_STOP_MIN_DYNAMICS = 0.15
 # Decoupled (velocity, acceleration, jerk) relative dynamics ratios to prevent
 # grasp-breakaway slip and FR3 joint-jerk (9000 rad/s^3) reflex faults.
 DEFAULT_ACCEL_TO_VEL_RATIO = 0.6
@@ -122,6 +122,7 @@ def run_native(
     idle_mode: Any,
     *,
     observer_stop_motion: Callable[[], Any] | None = None,
+    sample_stop: Callable[[Any], None] | None = None,
 ) -> Any:
     """One native trajectory. Timed joins allow cancellation and state checks."""
 
@@ -148,10 +149,27 @@ def run_native(
                         isinstance(cause, ObserverStop)
                         and observer_stop_motion is not None
                     ):
-                        robot.move(observer_stop_motion(), asynchronous=True)
+                        try:
+                            robot.move(observer_stop_motion(), asynchronous=True)
+                        except Exception:
+                            # A failed replacement must not leave the old command running.
+                            if robot.is_in_control:
+                                robot.stop()
+                                robot.join_motion()
+                            raise
                     else:
                         robot.stop()
-                    robot.join_motion()
+                    if isinstance(cause, ObserverStop) and sample_stop is not None:
+                        # Do not dispatch the same interrupt again during braking.
+                        while not robot.join_motion(0.01):
+                            try:
+                                sample_stop(robot.state)
+                            except Exception:
+                                # Telemetry must never cause an early exit from join.
+                                robot.join_motion()
+                                break
+                    else:
+                        robot.join_motion()
                 if isinstance(cause, ObserverStop):
                     wait_for_stationary(
                         robot,
@@ -198,6 +216,56 @@ def make_relative_dynamics(
         return api.RelativeDynamicsFactor(vel)
 
 
+def _braking_distance(speed, acceleration, a_limit, j_limit):
+    """Integrate a jerk-limited ramp down, optional plateau, then ramp to zero."""
+    a = float(np.clip(acceleration, -a_limit, a_limit))
+    # At the end of a deceleration ramp the original segment is already stopping.
+    if a < 0 and speed <= a * a / (2 * j_limit):
+        return float("inf")
+    peak = min(a_limit, np.sqrt(j_limit * speed + 0.5 * a * a))
+    ramp = (peak + a) / j_limit
+    cruise = max(0.0, (speed + (a * a / 2 - peak * peak) / j_limit) / peak)
+    x = 0.0
+    for dt, jerk in ((ramp, -j_limit), (cruise, 0.0), (peak / j_limit, j_limit)):
+        x += dt * (speed + dt * (a / 2 + jerk * dt / 6))
+        speed += dt * (a + jerk * dt / 2)
+        a += jerk * dt
+    return x
+
+
+def _translation_stop(raw, goal, limits):
+    """Shorten a straight segment using Franky's local waypoint reference frame."""
+    if limits is None or goal is None:
+        return None
+    pose = np.asarray(raw.O_T_EE_c.matrix)
+    rotation = pose[:3, :3]
+    velocity = rotation.T @ np.asarray(raw.O_dP_EE_c.linear)
+    acceleration = rotation.T @ np.asarray(raw.O_ddP_EE_c.linear)
+    remaining = rotation.T @ (goal[:3, 3] - pose[:3, 3])
+    if not np.isfinite([velocity, acceleration, remaining]).all():
+        return None
+    if not np.allclose(rotation, goal[:3, :3], atol=1e-5, rtol=0):
+        return None
+    axis = int(np.argmax(np.abs(velocity)))
+    speed = abs(velocity[axis])
+    if speed < 1e-6 or velocity[axis] * remaining[axis] <= 0:
+        return None
+    # Franky synchronizes time across axes, so the velocity need not be parallel
+    # to the endpoint vector. Brake along the tangent within each axis's travel.
+    distance = _braking_distance(speed, np.sign(velocity[axis]) * acceleration[axis], *limits)
+    # Budget three control ticks for sampling and submitting a replacement.
+    # Bound this allowance by the original segment even during deceleration.
+    offset = velocity * (distance / speed + 0.003) if np.isfinite(distance) else remaining
+    offset = np.clip(offset, np.minimum(remaining, 0), np.maximum(remaining, 0))
+    target = pose.copy()
+    world_offset = rotation @ offset
+    world_remaining = goal[:3, 3] - pose[:3, 3]
+    target[:3, 3] += np.clip(
+        world_offset, np.minimum(world_remaining, 0), np.maximum(world_remaining, 0)
+    )
+    return target
+
+
 def move_cartesian(
     arm: Any,
     command: np.ndarray,
@@ -206,6 +274,7 @@ def move_cartesian(
     *,
     motion_log: Path | None = None,
     holding: bool = False,
+    update=None,
 ) -> Any:
     """Execute one absolute controller-frame Cartesian trajectory."""
     api = arm._franky
@@ -213,10 +282,18 @@ def move_cartesian(
         HOLDING_DYNAMICS_SCALE if holding else 1.0
     )
     dynamics = make_relative_dynamics(api, motion_vel)
-    stop_vel = max(motion_vel, OBSERVER_STOP_MIN_DYNAMICS)
-    stop_dynamics = make_relative_dynamics(
-        api, stop_vel, accel_factor=stop_vel, jerk_factor=stop_vel
-    )
+    # Read limits before control starts. Use the same dynamics for replacement.
+    robot = arm._robot
+    stop_goal = command
+    limits = None
+    if hasattr(robot, "translation_acceleration_limit"):
+        scale = robot.relative_dynamics_factor
+        limits = (
+            robot.translation_acceleration_limit.get() * scale.acceleration * dynamics.acceleration,
+            robot.translation_jerk_limit.get() * scale.jerk * dynamics.jerk,
+        )
+        if not all(np.isfinite(x) and x > 0 for x in limits):
+            raise ValueError("Invalid Franky translation limits")
     # Keep the initial setpoint constant while FCI starts accepting commands.
     # A relative identity holds the current pose within the same native motion.
     start = api.CartesianState(api.RobotPose(api.Affine(np.eye(4))))
@@ -233,13 +310,53 @@ def move_cartesian(
         relative_dynamics_factor=dynamics,
     )
 
-    def execute(check_state):
+    def redirect(command):
+        nonlocal stop_goal
+        # Same control session and dynamics. Never insert a second startup hold.
+        # A queued continuation must pass through the original endpoint.
+        targets = command if isinstance(command, tuple) else (command,)
+        replacement = api.CartesianWaypointMotion(
+            [
+                api.CartesianWaypoint(
+                    api.CartesianState(api.RobotPose(api.Affine(pose))),
+                    api.ReferenceType.Absolute,
+                )
+                for pose in targets
+            ],
+            relative_dynamics_factor=dynamics,
+        )
+        if not arm._robot.is_in_control:
+            return False
+        arm._robot.move(replacement, asynchronous=True)
+        stop_goal = targets[0] if len(targets) == 1 else None
+        return True
+
+    def stop_motion():
+        target = _translation_stop(robot.state, stop_goal, limits)
+        # Keep the previous relative hold for rotations and unverified segments.
+        relative = target is None
+        waypoint = api.CartesianWaypoint(
+            api.CartesianState(api.RobotPose(api.Affine(np.eye(4) if relative else target))),
+            api.ReferenceType.Relative if relative else api.ReferenceType.Absolute,
+            hold_target_duration=api.Duration(STOP_HOLD_MS),
+        )
+        return api.CartesianWaypointMotion(
+            [waypoint], relative_dynamics_factor=dynamics
+        )
+
+    def execute(check_state, sample_stop=None):
+        def monitor(raw):
+            check_state(raw)
+            if update is not None and raw.robot_mode == api.RobotMode.Move:
+                update(raw, redirect)
+
         return run_native(
             arm._robot,
             motion,
-            check_state,
+            monitor,
             api.RobotMode.Idle,
-            observer_stop_motion=lambda: api.CartesianStopMotion(stop_dynamics),
+            observer_stop_motion=stop_motion,
+            sample_stop=sample_stop,
         )
 
     if motion_log is None:
@@ -258,7 +375,7 @@ def move_cartesian(
         check(raw)
 
     try:
-        result = execute(checked_state)
+        result = execute(checked_state, trace.observe)
     except Exception as exc:
         # Native control has stopped before any disk I/O.
         trace.write(exc, arm._robot)

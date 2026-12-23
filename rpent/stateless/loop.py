@@ -25,6 +25,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -41,6 +42,13 @@ from rpent.planner.base import Planner, PlannerResult
 from rpent.planner.capabilities import InputTokenBudgetExceeded
 from rpent.planner.stop import normalize_stop_info
 from rpent.prompt.stateless_code import adapt_stateless_system_prompt
+from rpent.stateless.ablation import (
+    PROFILES,
+    describe_motion,
+    instructions,
+    pause_for_preparation,
+    review_request,
+)
 from rpent.stateless.async_observer import (
     AsyncEnvironmentObserver,
     ObserverVerdict,
@@ -335,6 +343,24 @@ def _classify_cell_stop_reason(
     return "cell_complete"
 
 
+def _continuous_keep(result: BackendTurnResult) -> BackendTurnResult:
+    """Accept only standalone no-op text. Never run assistant text as code."""
+    if (
+        result.status == "no_code"
+        and result.code is None
+        and result.metadata.get("no_code_reason") == "text_only"
+        and (result.assistant_text or "").strip() in {"# KEEP", "KEEP"}
+    ):
+        return replace(
+            result,
+            code="KEEP",
+            status="completed",
+            error=None,
+            metadata={**result.metadata, "plain_text_keep": True},
+        )
+    return result
+
+
 def _turn_image_records(
     turn_images: list[TurnImage],
     turn_result: BackendTurnResult | None = None,
@@ -597,6 +623,7 @@ class StatelessCodeLoop(Planner):
         )
         continuous = os.getenv("RPENT_CONTINUOUS_PLANNER") == "1"
         if continuous:
+            profile = PROFILES[os.getenv("RPENT_ABLATION", "I")]
             if self.async_observer is not None or not hasattr(
                 toolkit.underlying_toolkit, "planner_observation"
             ):
@@ -606,7 +633,7 @@ class StatelessCodeLoop(Planner):
             protocol = STRUCTURED_SUBMISSION_PROTOCOL.replace(
                 "After acknowledgement the host ends model generation, executes the accepted\n"
                 "cell, and supplies execution results and current images in the NEXT decision.",
-                INSTRUCTIONS,
+                instructions(profile, INSTRUCTIONS),
             )
             effective_system_prompt = effective_system_prompt.replace(
                 STRUCTURED_SUBMISSION_PROTOCOL, protocol
@@ -815,7 +842,9 @@ class StatelessCodeLoop(Planner):
                     stop_event,
                     effective_max_cells,
                     started + self.wall_timeout_s if self.wall_timeout_s else None,
+                    profile=profile,
                 )
+            motion_owners = {}
             for turn in range(1, effective_max_cells + 1):
                 if plan and plan.closed:
                     break
@@ -873,12 +902,21 @@ class StatelessCodeLoop(Planner):
                             if plan.closed:
                                 abort_episode_early = True
                                 break
-                            if plan.snapshot()[0]["version"] != boundary["version"]:
+                            if profile.live_edits:
+                                boundary, cell_records = plan.snapshot()
+                                cells_executed = len(cell_records)
+                                total_tool_calls = sum(
+                                    len(c["calls"]) for c in cell_records
+                                )
+                            elif plan.snapshot()[0]["version"] != boundary["version"]:
                                 continue
                             boundary["output_tokens_used"] = total_output_tokens
                             state = obs_result.data["state"]
                             boundary = planner_view(
-                                boundary, cell_records, state.pop("execution", None)
+                                boundary,
+                                cell_records,
+                                state.pop("execution", None),
+                                profile,
                             )
                             state["plan"] = boundary
                         else:
@@ -971,7 +1009,24 @@ class StatelessCodeLoop(Planner):
                         ):
                             stale_measurements_cutoff = len(measurements)
 
-                    prefix = queue_preface(boundary) if plan else ""
+                    if plan and profile.motion_context:
+                        # _extract_observation copied the state. Keep the executor's
+                        # original metadata and the stored observation untouched.
+                        obs_state = deepcopy(obs_state)
+                        describe_motion(obs_state)
+                        review_request(obs_state, profile, motion_owners=motion_owners)
+                        if execution_certain and pause_for_preparation(
+                            obs_state["plan"], profile, motion_owners
+                        ):
+                            remaining = self._remaining_wall_s(started)
+                            if remaining is not None and remaining <= self._min_attempt_budget_s:
+                                stop_reason = "wall_budget_exhausted"
+                                stop_detail = "wall budget exhausted during motion preparation"
+                                abort_episode_early = True
+                                break
+                            # Continue consuming frames without spending a planner turn.
+                            continue
+                    prefix = queue_preface(boundary, profile) if plan else ""
                     turn_system_prompt = prefix + effective_system_prompt
 
                     def _assemble_user_text() -> tuple[str, int]:
@@ -1121,6 +1176,8 @@ class StatelessCodeLoop(Planner):
 
                         attempt_started = time.monotonic()
                         try:
+                            if plan and turn < effective_max_cells:
+                                plan.start_capture()
                             turn_result = self.backend.submit_turn(
                                 turn=turn,
                                 next_cell_index=cells_executed + 1,
@@ -1129,6 +1186,8 @@ class StatelessCodeLoop(Planner):
                                 images=turn_images,
                                 timeout_s=attempt_timeout_s,
                             )
+                            if plan:
+                                turn_result = _continuous_keep(turn_result)
                             cancelled_at_attempt = stop_event.is_set()
                         except InputTokenBudgetExceeded as exc:
                             budget_exceeded = exc
@@ -1550,6 +1609,14 @@ class StatelessCodeLoop(Planner):
                             "usage": turn_usage,
                             **observability_fields,
                             "plan_update": update,
+                            **(
+                                {
+                                    "assistant_text": turn_result.assistant_text,
+                                    "plain_text_keep": True,
+                                }
+                                if result_meta.get("plain_text_keep")
+                                else {}
+                            ),
                             "plan_before": boundary,
                             "system_prompt_prefix": prefix,
                             "elapsed_s": time.monotonic() - turn_started,

@@ -967,3 +967,102 @@ def test_continuous_png_error_and_rollback(tmp_path, monkeypatch):
         state.save("wrist.png", image, step=step)
     with pytest.raises(OSError, match="disk full"):
         state.close_frames()
+
+
+@pytest.mark.parametrize("profile", ["J", "P"])
+def test_visual_anchor_edge_roundtrip(tmp_path, monkeypatch, profile):
+    from robots.franka.stateless import StatelessFrankaToolkit
+    from rpent.dashboard.events import NullDashboardEventSink
+
+    env = FakeEnv()
+    env.meta = {"backend": "native_fr3"}
+    monkeypatch.setenv("RPENT_ABLATION", profile)
+    monkeypatch.setattr("robots.franka.toolkit.fingerprint", lambda: {})
+    monkeypatch.setattr("rpent.utils.logging._output_dir", tmp_path)
+    env.get_robot_state = lambda: {
+        "raw_base_state": {"tcp_pose": [0.5, 0, 0.2, 0, 0, 0, 1]}
+    }
+    env.get_observation = lambda **kw: {
+        **env._obs(),
+        "edge_frame": 2,
+        "edge_depths": [],
+        "paired_state": env.get_robot_state(),
+    }
+    sent = []
+    env.edge_call = lambda *a, **kw: {"point_base": [0.51, 0, 0.14]}
+
+    def move(xyz, **kw):
+        sent.append(kw)
+        return {"ok": True}
+
+    env.move_pose = move
+
+    def localize(*a, project, **kw):
+        return np.array(project(camera="third_person", col=3, row=4)["point_base"])
+
+    monkeypatch.setattr("robots.franka.stateless.localize", localize)
+    toolkit = StatelessFrankaToolkit(
+        runtime_kwargs={
+            "env": env,
+            "task_description": "lift",
+            "stateless_grounder": object(),
+        },
+        dashboard_events=NullDashboardEventSink(),
+        memory=None,
+        state_output_dir=tmp_path,
+    )
+    try:
+        reply = toolkit.execute_tool(
+            "move_pose", {"target": {"query": "cube", "offset_xyz": [0, 0, 0.1]}}
+        )
+        assert not reply.is_error, reply
+        assert ("anchor" in sent[0]) == (profile == "P")
+        if profile == "P":
+            assert sent[0]["anchor"]["xy"] == [3, 4]
+            assert sent[0]["anchor"]["frame"] == 2
+            assert sent[0]["anchor"]["xyz"] == [0.51, 0, 0.14]
+    finally:
+        toolkit.close()
+
+
+def test_state_receipt_and_on_demand_observation(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from robots.franka.stateless import StatelessFrankaToolkit
+    from rpent.dashboard.events import NullDashboardEventSink
+
+    monkeypatch.setenv("RPENT_ABLATION", "W")
+    monkeypatch.setenv("RPENT_CONTINUOUS_PLANNER", "1")
+    monkeypatch.setattr("robots.franka.toolkit.fingerprint", lambda: {})
+    env = FakeEnv()
+    env.meta = {"backend": "native_fr3"}
+    measured = {"raw_base_state": {**env.get_robot_state(), "gripper_open": True}}
+    env.get_robot_state = Mock(return_value=measured)
+    env.move_pose = Mock(return_value={
+        "ok": True, "target_reached": True, "command_completed": True,
+        "_endpoint_state": measured,
+    })
+    kit = StatelessFrankaToolkit(
+        runtime_kwargs={"env": env, "task_description": "test", "stateless_grounder": None},
+        dashboard_events=NullDashboardEventSink(), memory=None, state_output_dir=tmp_path,
+    )
+    try:
+        count = env.observation_calls
+        env.get_robot_state.reset_mock()
+        xyz = [0.52, 0.0, 0.2]
+        result = kit.execute_tool("move_pose", {"position_xyz": xyz})
+        assert not result.is_error and not result.images
+        assert result.data["result"]["command_completed"]
+        assert kit.data_state().data["robot"]["gripper_open"]
+        assert env.observation_calls == count
+        env.get_robot_state.assert_not_called()
+        assert len(kit.observe().images) == 2
+        assert env.observation_calls == count + 1
+        assert kit.data_state().data["result"]["target_reached"]
+        kit.observe()
+        assert env.observation_calls == count + 1
+        env.move_pose.return_value = {"ok": False, "error": "failed"}
+        assert kit.execute_tool("move_pose", {"position_xyz": xyz}).is_error
+        assert env.observation_calls == count + 2
+    finally:
+        kit.close()

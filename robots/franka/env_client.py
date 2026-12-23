@@ -105,6 +105,13 @@ class FrankaEnvClient(BaseEnvClient):
             timeout_s=self._TIMEOUT_S["default"],
         )
 
+    def extend_translation(self, motion_id, first, second):
+        return self._client.call(
+            "edge.extend_translation",
+            kwargs={"motion_id": motion_id, "first": first, "second": second},
+            timeout_s=2.0,
+        )
+
     def interrupt_motion(self, motion_id: int):
         """Request a stop only for the trajectory seen by this planner turn."""
         if type(motion_id) is not int or motion_id <= 0:
@@ -155,9 +162,11 @@ class FrankaEnvClient(BaseEnvClient):
         quaternion_xyzw: np.ndarray | list[float] | None = None,
         *,
         allow_symmetry_flip: bool | None = None,
+        anchor=None,
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
-            "position_xyz": np.asarray(position_xyz, dtype=np.float32)
+            **({"anchor": anchor} if anchor is not None else {}),
+            "position_xyz": np.asarray(position_xyz, dtype=np.float32),
         }
         if quaternion_xyzw is not None:
             kwargs["quaternion_xyzw"] = np.asarray(quaternion_xyzw, dtype=np.float32)

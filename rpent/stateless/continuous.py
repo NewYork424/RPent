@@ -25,6 +25,7 @@ from typing import Any
 
 from rpent import experiment_metrics as metrics
 from rpent.code_policy.feedback import validate_python_syntax
+from rpent.stateless.ablation import PROFILES
 
 INSTRUCTIONS = """You edit one live plan while the host executes it one top-level statement at a time.
 READ ONLY: prior cells and receipts, state.plan.recent_read_only (copies of
@@ -93,10 +94,12 @@ LIFT_REVIEW = """The upward lift is already running. Review the live agentview f
 """
 
 
-def queue_preface(boundary):
+def queue_preface(boundary, profile=PROFILES["I"]):
     """Use a short review prompt at a grasp boundary or with queued work."""
     if boundary.get("interruption"):
         return "Stopped. Inspect live images. Fresh namespace. Submit new code or # CONFIRM for a valid standalone visual approach draft. Never repeat interrupted displacement."
+    if not profile.specialized:
+        return ""
     if boundary.get("check_retention"):
         return LIFT_REVIEW
     if boundary["running"] and boundary["pending"]:
@@ -106,8 +109,44 @@ def queue_preface(boundary):
     return ""
 
 
-def planner_view(boundary, history, execution):
+_GRIPPER_TOOLS = {"set_gripper", "close_gripper", "open_gripper"}
+
+
+def _gripper_record(entry, cell):
+    """Measured TCP in base meters at the gripper receipt, not the current pose."""
+    data = entry.get("result") or {}
+    receipt = data.get("result") or {}
+    raw = (data.get("state") or {}).get("raw_base_state") or {}
+    return {
+        "cell": cell,
+        "ok": receipt.get("ok"),
+        "object_detected": receipt.get("object_detected"),
+        "open": receipt.get("target_gripper_open", raw.get("gripper_open")),
+        "xyz": list(raw.get("tcp_pose", []))[:3],
+        "position": (receipt.get("gripper") or {}).get("position"),
+    }
+
+
+def _last_gripper_action(boundary, history):
+    # A compound statement can have completed a call before the cell ends.
+    for action in reversed(boundary.get("completed_actions", [])):
+        if "gripper_result" in action:
+            return action["gripper_result"]
+    for record in reversed(history):
+        for entry in reversed(record.get("calls", [])):
+            if entry.get("tool") in _GRIPPER_TOOLS:
+                return _gripper_record(entry, record["cell"])
+    return None
+
+
+def planner_view(boundary, history, execution, profile=PROFILES["I"]):
     """Describe immutable context and the editable suffix without changing the plan."""
+    if not profile.progress:
+        return {
+            key: value
+            for key, value in boundary.items()
+            if key not in {"current_action", "completed_actions"}
+        }
     view = {
         **boundary,
         "recent_read_only": [
@@ -116,35 +155,16 @@ def planner_view(boundary, history, execution):
         "editable": "pending",
     }
     view["pending_statements"] = len(boundary["pending"])
-    # Only actual calls count: a guarded Python statement may do nothing.
-    for record in reversed(history):
-        last = next(
-            (
-                c
-                for c in reversed(record.get("calls", []))
-                if c.get("tool") in {"set_gripper", "open_gripper", "close_gripper"}
-            ),
-            None,
-        )
+    if profile.gripper_memory or profile.specialized:
+        last = _last_gripper_action(boundary, history)
         if last is not None:
-            data = last.get("result") or {}
-            receipt = data.get("result") or {}
-            raw = (data.get("state") or {}).get("raw_base_state") or {}
-            view["last_gripper_action"] = {
-                "cell": record["cell"],
-                "ok": receipt.get("ok"),
-                "object_detected": receipt.get("object_detected"),
-                "xyz": raw.get("tcp_pose", [])[:3],
-                "position": (receipt.get("gripper") or {}).get("position"),
-            }
-            break
-    for action in reversed(boundary.get("completed_actions", [])):
-        if "gripper_result" in action:
-            view["last_gripper_action"] = action["gripper_result"]
-            break
+            view["last_gripper_action"] = last
+    if not profile.specialized:
+        if boundary["running"]:
+            view["progress"] = execution or {"phase": "awaiting_result"}
+        return view
     if not boundary["running"]:
         return view
-
     progress = execution or {"phase": "awaiting_result"}
     view["progress"] = progress
     active = boundary.get("current_action") or {}
@@ -179,6 +199,14 @@ def planner_view(boundary, history, execution):
         view["check_retention"] = True
         view["update"] = (
             "Check the lift now. Is the object following the fingers and off the surface? Only then plan transfer. If still on table cancel any pending transfer. KEEP if uncertain and no transfer is queued."
+        )
+        return view
+    if profile.replay_feedback and active.get("tool") == "move_pose":
+        view["update"] = hint + (
+            " The visual approach is committed. Do not copy the running assignment or change its offset. "
+            'Return python(code="KEEP") while waiting for evidence or if pending is sufficient. '
+            "Otherwise start directly with the next distinct step guarded by the receipt. "
+            "For clear disturbance during motion use # INTERRUPT."
         )
         return view
     view["update"] = hint + (
@@ -261,14 +289,222 @@ def same_call(left: str, right: str, active=None, *, append=False) -> bool:
     )
 
 
-def _descent(action):
-    """Return the downward travel for a near-vertical literal translation."""
+def hover_replay(active, source):
+    """Compare literal same-view approaches only while their target is in flight."""
+    if not active or active.get("tool") != "move_pose":
+        return None
+    candidate = _literal_action(_boundary_action(source))
+    if not candidate or candidate[0] != "move_pose":
+        return None
+    before, after = active["arguments"], candidate[1]
+    if set(before) != {"target"} or set(after) != {"target"}:
+        return None
+    a, b = before["target"], after["target"]
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return None
+    if not a.get("query") or a.get("query") != b.get("query"):
+        return None
+    for field, default in (("camera", "agentview"), ("intent", "locate")):
+        if a.get(field, default) != b.get(field, default):
+            return None
+    offsets = []
+    for target in (a, b):
+        if set(target) - {"query", "camera", "intent", "offset_xyz"}:
+            return None
+        xyz = target.get("offset_xyz")
+        if (
+            not isinstance(xyz, (list, tuple))
+            or len(xyz) != 3
+            or not all(type(x) in (int, float) and math.isfinite(x) for x in xyz)
+        ):
+            return None
+        offsets.append(xyz)
+    first, second = offsets
+    if tuple(first[:2]) != tuple(second[:2]) or min(first[2], second[2]) < 0.06:
+        return None
+    change = abs(second[2] - first[2])
+    if 0 < change <= 0.015 + 1e-9:
+        return change
+    return None
+
+
+def _translation(action):
+    """Read a concrete displacement without evaluating planner expressions."""
     if not action or action[0] != "move_delta":
         return None
     xyz = action[1].get("delta_xyz")
     if not isinstance(xyz, (list, tuple)) or len(xyz) != 3:
         return None
     if not all(type(v) in (float, int) and math.isfinite(v) for v in xyz):
+        return None
+    return xyz
+
+
+def translation_similarity(previous, candidate, *, fine_adjustment_m=0.0):
+    """Compare base-frame move_delta calls only, with no motion or model RPC."""
+    a, b = _translation(previous), _translation(candidate)
+    if a is None or b is None:
+        return None
+    u, v = math.hypot(*a), math.hypot(*b)
+    if not (0 < u < math.inf and 0 < v < math.inf):
+        return None
+    if v <= fine_adjustment_m:
+        return None
+    cosine = sum((x / u) * (y / v) for x, y in zip(a, b))
+    ratio = min(u, v) / max(u, v)
+    return {
+        "before": list(a),
+        "after": list(b),
+        "cosine": cosine,
+        "ratio": ratio,
+        "similar": cosine >= 0.99 and ratio >= 0.80 - 1e-12,
+    }
+
+
+def compare_update(
+    running, active, completed, pending, mode, source, *, fine_adjustment_m=0.0
+):
+    """The predecessor of an append is the queue tail, not a replaced action."""
+    origin = "running"
+    if mode == "append" and pending:
+        prior = _literal_action(_boundary_action("\n".join(pending), last=True))
+        origin = "pending"
+    elif active:
+        prior = (active["tool"], active["arguments"])
+    elif running and not completed:
+        # Before the first tool callback, only a single unambiguous call is known.
+        calls = _robot_calls(ast.parse(running))
+        prior = _literal_action(calls[0]) if len(calls) == 1 else None
+    else:
+        return None
+    if not prior or prior[0] != "move_delta":
+        return None
+    score = translation_similarity(
+        prior,
+        _literal_action(_boundary_action(source)),
+        fine_adjustment_m=fine_adjustment_m,
+    )
+    if score is not None:
+        return {"origin": origin, **score}
+    return None
+
+
+class _ResolvedValues(ast.NodeTransformer):
+    """Fold inert Python data only. Never execute model code on the host."""
+
+    def __init__(self, known):
+        self.known = known
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load) and node.id in self.known:
+            return ast.parse(repr(self.known[node.id]), mode="eval").body
+        return node
+
+    def visit_BinOp(self, node):
+        self.generic_visit(node)
+        try:
+            a, b = ast.literal_eval(node.left), ast.literal_eval(node.right)
+            if type(a) not in (float, int) or type(b) not in (float, int):
+                return node
+            if not math.isfinite(a) or not math.isfinite(b):
+                return node
+            if isinstance(node.op, ast.Add):
+                value = a + b
+            elif isinstance(node.op, ast.Sub):
+                value = a - b
+            elif isinstance(node.op, ast.Mult):
+                value = a * b
+            elif isinstance(node.op, ast.Div):
+                value = a / b
+            else:
+                return node
+            return ast.Constant(value) if math.isfinite(value) else node
+        except (TypeError, ValueError, ArithmeticError):
+            return node
+
+
+def _resolved_statement(line, known):
+    stmt = _ResolvedValues(known).visit(ast.parse(line).body[0])
+    while isinstance(stmt, ast.If):
+        try:
+            branch = stmt.body if ast.literal_eval(stmt.test) else stmt.orelse
+        except (TypeError, ValueError):
+            return None
+        if len(branch) != 1:
+            return None
+        stmt = branch[0]
+    return stmt
+
+
+def _simple_delta(source):
+    """Only a standalone literal call or a single-name receipt assignment."""
+    nodes = ast.parse(source).body
+    if len(nodes) != 1:
+        return None
+    stmt = nodes[0]
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+    ):
+        name = stmt.targets[0].id
+    elif isinstance(stmt, ast.Expr):
+        name = None
+    else:
+        return None
+    node = _boundary_action(source)
+    if (
+        node is None
+        or not isinstance(stmt.value, ast.Call)
+        or ast.dump(stmt.value) != ast.dump(node)
+    ):
+        return None
+    action = _literal_action(node)
+    if (
+        not action
+        or set(action[1]) != {"delta_xyz"}
+        or len(node.args) + len(node.keywords) != 1
+    ):
+        return None
+    xyz = _translation(action)
+    return (name, xyz) if xyz else None
+
+
+def _within_update(lines, *, fine_adjustment_m=0.0):
+    """Find literal adjacent replays, including inside a single conditional branch."""
+
+    def scan(stmts, prior):
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                left, hit = scan(stmt.body, prior)
+                if hit:
+                    return [], hit
+                right, hit = scan(stmt.orelse, prior)
+                if hit:
+                    return [], hit
+                prior = list({repr(v): v for v in left + right}.values())
+                continue
+            if not isinstance(stmt, (ast.Expr, ast.Assign)):
+                prior = []
+                continue
+            for call in _robot_calls(stmt):
+                action = _literal_action(call)
+                for prev in prior:
+                    score = translation_similarity(
+                        prev, action, fine_adjustment_m=fine_adjustment_m
+                    )
+                    if score and score["similar"]:
+                        return [], dict(origin="proposal", **score)
+                prior = [action] if action and action[0] == "move_delta" else []
+        return prior, None
+
+    return scan(ast.parse("\n".join(lines)).body, [])[1]
+
+
+def _descent(action):
+    """Return the downward travel for a near-vertical literal translation."""
+    xyz = _translation(action)
+    if xyz is None:
         return None
     x, y, z = xyz
     if z < 0 and math.hypot(x, y) <= min(0.002, -0.1 * z):
@@ -373,7 +609,14 @@ class ContinuousPlan:
         stop: threading.Event,
         limit: int,
         deadline: float | None,
+        *,
+        profile=PROFILES["I"],
     ):
+        self.profile = profile
+        self._joined = None
+        self._extend = getattr(
+            getattr(toolkit, "underlying_toolkit", None), "extend_translation", None
+        )
         self.toolkit = toolkit
         self.root = root
         self.stop = stop
@@ -405,8 +648,17 @@ class ContinuousPlan:
         self._observe = getattr(
             getattr(toolkit, "underlying_toolkit", None), "planner_observation", None
         )
+        self._resolve = getattr(
+            getattr(toolkit, "underlying_toolkit", None), "resolve_waypoint", None
+        )
+        self._vision = ThreadPoolExecutor(1, thread_name_prefix="waypoint")
+        self._locate_job = None
+        self._bindings = {}
+        self._known = {}
         self._camera = ThreadPoolExecutor(1, thread_name_prefix="idle-frame")
         self._idle_frame = None
+        self._ahead = None
+        self._capture_epoch = 0
         self._stopping = None
         self._review = None
         self._review_frame = None
@@ -415,6 +667,89 @@ class ContinuousPlan:
         )
         self.thread = threading.Thread(target=self._run, name="plan-executor")
         self.thread.start()
+
+    def start_capture(self):
+        """Overlap the next RGB/state pair with inference. Never queue camera calls."""
+        if not self.profile.parallel_capture or not self._observe:
+            return
+        with self.cv:
+            if (
+                self._ahead is not None
+                or self.closed
+                or self.drain
+                or self.stop.is_set()
+            ):
+                return
+            self._ahead = self._camera.submit(self._capture_next)
+
+    def _capture_next(self):
+        # A speculative read cannot release a failed-gripper interlock or change
+        # the frame number being attributed to the current inference request.
+        with self.cv:
+            epoch = self._capture_epoch
+        started = time.monotonic()
+        metrics.local.speculative = True
+        metrics.local.frame = None
+        try:
+            result = self._observe()
+            return epoch, started, time.monotonic(), metrics.local.frame, result
+        finally:
+            metrics.local.speculative = False
+
+    def _parallel_observation(self, version):
+        with self.cv:
+            future, self._ahead = self._ahead, None
+        if future is None:
+            return self._camera.submit(self._observe).result()
+        requested = time.monotonic()
+        epoch, started, finished, frame, result = future.result()
+        now = time.monotonic()
+        with self.cv:
+            if version != self.version:
+                # The loop already retries changed snapshots. Avoid a second
+                # camera call whose result it would immediately discard.
+                metrics.log(
+                    "planner_capture",
+                    frame=frame,
+                    version=version,
+                    reason="retry_snapshot",
+                    age_s=now - started,
+                    wait_s=now - requested,
+                    ready=finished <= requested,
+                )
+                return result
+            if epoch != self._capture_epoch:
+                reason = "boundary"
+            elif (
+                self._stopping
+                or self._review
+                or getattr(
+                    getattr(self.toolkit, "underlying_toolkit", None),
+                    "_gripper_failed",
+                    False,
+                )
+            ):
+                reason = "recovery"
+            elif now - started > 0.45:
+                reason = "expired"
+            elif result.is_error or result.execution_uncertain:
+                reason = "invalid"
+            else:
+                reason = "hit"
+        metrics.log(
+            "planner_capture",
+            frame=frame,
+            version=version,
+            reason=reason,
+            age_s=now - started,
+            wait_s=now - requested,
+            ready=finished <= requested,
+        )
+        if reason == "hit":
+            if frame is not None:
+                metrics.planner_frame = frame
+            return result
+        return self._camera.submit(self._observe).result()
 
     def observation(self, version):
         """Overlap a fresh post-action capture with an outstanding planner request."""
@@ -429,8 +764,19 @@ class ContinuousPlan:
                     metrics.log("idle_frame_hit", version=v, age_s=age)
                     return result
             metrics.log("idle_frame_expired", version=v)
-        result = self._camera.submit(self._observe).result()
+        result = (
+            self._parallel_observation(version)
+            if self.profile.parallel_capture
+            else self._camera.submit(self._observe).result()
+        )
         with self.cv:
+            if (
+                self.profile.otg
+                and (self.profile.live_edits or version == self.version)
+                and not result.is_error
+                and not result.execution_uncertain
+            ):
+                self._try_extend(result.data.get("state", {}).get("execution"))
             if (
                 self._review
                 and self.version == version
@@ -443,6 +789,225 @@ class ContinuousPlan:
             ):
                 self._review_frame = version
         return result
+
+    def _try_extend(self, progress):
+        """Transfer a pending motion to the controller under the queue lock."""
+        if (
+            not self.profile.otg
+            or not self.profile.compare_translation
+            or not self._extend
+            or (self._joined and not self.profile.live_edits)
+            or self._stopping
+            or self._review
+            or self.closed
+            or self.stop.is_set()
+            or not self.running
+            or not self.pending
+            or not self.current_action
+            or self.current_action["tool"] != "move_delta"
+            or (self.completed_actions and not self.profile.live_edits)
+            or not progress
+            or progress.get("phase") != "motion_in_progress"
+            or type(progress.get("motion_id")) is not int
+            or (self.deadline and time.monotonic() >= self.deadline)
+        ):
+            return
+        turn, line = self.pending[0]
+        if self.profile.live_edits:
+            self._extend_queue(progress["motion_id"], turn, line)
+            return
+        a, b = _simple_delta(self.running), _simple_delta(line)
+        if not a or not b or a[0] != b[0]:
+            return
+        first, second = a[1], b[1]
+        if list(self.current_action["arguments"].get("delta_xyz") or []) != list(first):
+            return
+        # Small corrections execute separately; they must not be fused into the prior move.
+        if math.hypot(*second) <= self.profile.fine_adjustment_m:
+            return
+        score = translation_similarity(
+            ("move_delta", {"delta_xyz": first}), ("move_delta", {"delta_xyz": second})
+        )
+        if (
+            not score
+            or score["similar"]
+            or score["cosine"] < 1 - 1e-12
+            or min(first[2], second[2]) < 0
+        ):
+            return
+        mid = progress["motion_id"]
+        try:
+            ack = self._extend(mid, first, second)
+            if (
+                ack.get("motion_id") != mid
+                or type(ack.get("ok")) is not bool
+                or (
+                    ack["ok"]
+                    and _translation(("move_delta", {"delta_xyz": ack.get("target")}))
+                    is None
+                )
+            ):
+                raise RuntimeError("Invalid extension acknowledgement")
+        except Exception:
+            self.pending.clear()
+            self.closed = True
+            self._save("extension_uncertain")
+            raise
+        metrics.log("otg_decision", turn=turn, first=first, second=second, **ack)
+        if not ack["ok"]:
+            return
+        self.pending.pop(0)
+        self._joined = {
+            "turn": turn,
+            "code": line,
+            "motion_id": mid,
+            "target": ack["target"],
+            "segments": {
+                "first": first,
+                "second": second,
+                "combined": [x + y for x, y in zip(first, second)],
+            },
+        }
+        self.running += "\n" + line
+        self.current_action = {
+            **self.current_action,
+            "arguments": {"delta_xyz": second},
+        }
+        self._save("otg_join")
+
+    def _extend_queue(self, mid, turn, line):
+        """Append a resolved motion. Never speculate through unexecuted Python."""
+        first = _translation(("move_delta", self.current_action["arguments"]))
+        if first is None:
+            return
+        known = self._known.copy()
+        for active in ast.parse(self.running).body:
+            # No outstanding side effects may be bypassed. The hook confirms
+            # that the enclosing conditional actually entered its motion.
+            while (
+                isinstance(active, ast.If)
+                and len(active.body) == 1
+                and not active.orelse
+            ):
+                active = active.body[0]
+            if (
+                not isinstance(active, (ast.Expr, ast.Assign))
+                or not isinstance(active.value, ast.Call)
+                or _robot_calls(active) != [active.value]
+            ):
+                return
+            if isinstance(active, ast.Assign):
+                for dest in active.targets:
+                    if not isinstance(dest, ast.Name):
+                        return
+                    known.pop(dest.id, None)
+        stmt = _resolved_statement(line, known)
+        name = None
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            name = stmt.targets[0].id
+        elif not isinstance(stmt, ast.Expr):
+            return
+        node = stmt.value
+        if not isinstance(node, ast.Call) or _robot_calls(stmt) != [node]:
+            return
+        if len({k.arg for k in node.keywords}) != len(node.keywords):
+            return
+        action = _literal_action(node)
+        if not action:
+            return
+        tool, args = action
+        if tool == "move_delta":
+            if set(args) != {"delta_xyz"} or _translation(action) is None:
+                return
+        elif tool == "move_pose":
+            if set(args) - {"target", "position_xyz", "quaternion_xyzw", "target_yaw"}:
+                return
+            if (args.get("target") is None) == (args.get("position_xyz") is None):
+                return
+            args = {k: v for k, v in args.items() if v is not None}
+            if "target" in args:
+                if not self._resolve:
+                    return
+                key = (mid, line)
+                if self._locate_job is None or self._locate_job[0] != key:
+                    if self._locate_job and not self._locate_job[1].done():
+                        return
+                    self._locate_job = (
+                        key,
+                        self._vision.submit(self._resolve, args["target"]),
+                    )
+                    return
+                job = self._locate_job[1]
+                if not job.done():
+                    return
+                try:
+                    xyz = job.result()
+                except Exception:
+                    return
+                if xyz is None:
+                    return
+                del args["target"]
+                args["position_xyz"] = xyz
+            if (
+                _translation(("move_delta", {"delta_xyz": args["position_xyz"]}))
+                is None
+            ):
+                return
+        else:
+            return
+        if tool == "move_delta":
+            score = translation_similarity(
+                ("move_delta", self.current_action["arguments"]),
+                action,
+                fine_adjustment_m=self.profile.fine_adjustment_m,
+            )
+            if score and score["similar"]:
+                return
+        prior = self._joined or {}
+        packet = dict(args, tool=tool, segment=prior.get("segment", 0))
+        try:
+            ack = self._extend(mid, first, packet)
+            if ack.get("motion_id") != mid or type(ack.get("ok")) is not bool:
+                raise RuntimeError("Invalid continuation acknowledgement")
+            metrics.log("otg_decision", turn=turn, first=first, second=packet, **ack)
+            if not ack["ok"]:
+                return
+            if (
+                ack.get("segment") != packet["segment"] + 1
+                or _translation(("move_delta", {"delta_xyz": ack.get("target")}))
+                is None
+            ):
+                raise RuntimeError("Invalid continuation endpoint")
+        except Exception:
+            self.pending.clear()
+            self.closed = True
+            self._save("extension_uncertain")
+            raise
+        self.pending.pop(0)
+        names = prior.get("bindings", [])
+        self._joined = {
+            "motion_id": mid,
+            "segment": ack["segment"],
+            "target": ack["target"],
+            "turn": turn,
+            "code": line,
+            "bindings": names + ([name] if name else []),
+            "segments": {
+                **prior.get("segments", {"first": first}),
+                **(
+                    {str(ack["segment"]): args["delta_xyz"]}
+                    if tool == "move_delta"
+                    else {}
+                ),
+            },
+        }
+        self.running += "\n" + line
+        self.current_action = {**self.current_action, "tool": tool, "arguments": args}
+        self._save("otg_join")
 
     def _request_interrupt(self, turn, code, progress):
         header, _, draft = code.strip().partition("\n")
@@ -468,7 +1033,7 @@ class ContinuousPlan:
             _, lines = parse(draft)
             if not lines:
                 return "invalid"
-            if same_call(self.running, draft, action):
+            if not self.profile.live_edits and same_call(self.running, draft, action):
                 visual = action["arguments"].get("target")
                 if header.strip() in ("# INTERRUPT blocked", "# INTERRUPT lost"):
                     draft = ""
@@ -511,6 +1076,7 @@ class ContinuousPlan:
                 k: context[k] for k in ("cell", "call", "tool", "arguments")
             }
             self.version += 1
+            self._capture_epoch += 1
             metrics.log(
                 "primitive_started", version=self.version, **self.current_action
             )
@@ -519,8 +1085,6 @@ class ContinuousPlan:
         with self.cv:
             if self.closed or not self.running:
                 return
-            data = entry.get("result") or {}
-            receipt = data.get("result") or {}
             if self._stopping:
                 # End even an unguarded multi-call cell before returning control
                 # to its Python process. Only a verified receipt permits replan.
@@ -529,23 +1093,19 @@ class ContinuousPlan:
                 )
             action = {k: entry[k] for k in ("cell", "call", "tool")}
             action["ok"] = not failed(entry)
-            if entry["tool"] in {"set_gripper", "close_gripper", "open_gripper"}:
-                raw = (data.get("state") or {}).get("raw_base_state") or {}
-                action["gripper_result"] = {
-                    "cell": entry["cell"],
-                    "ok": receipt.get("ok"),
-                    "object_detected": receipt.get("object_detected"),
-                    "open": receipt.get("target_gripper_open", raw.get("gripper_open")),
-                    "xyz": list(raw.get("tcp_pose", []))[:3],
-                    "position": (receipt.get("gripper") or {}).get("position"),
-                }
+            if entry["tool"] in _GRIPPER_TOOLS:
+                action["gripper_result"] = _gripper_record(entry, entry["cell"])
             self.completed_actions.append(action)
             self.current_action = None
             self.version += 1
+            self._capture_epoch += 1
             metrics.log("primitive_completed", version=self.version, **action)
 
     def _save(self, event: str):
         self.version += 1
+        # Editing only unclaimed Python does not change the physical scene.
+        if event not in {"append", "replace"}:
+            self._capture_epoch += 1
         if self.tracking is not None:
             self.tracking.update(
                 event, self.running, [x[1] for x in self.pending], self.closed
@@ -579,6 +1139,7 @@ class ContinuousPlan:
             "completed_actions": list(self.completed_actions),
             "pending": [x[1] for x in self.pending],
             "feedback": self.message,
+            **({"joined_translation": self._joined} if self._joined else {}),
             **({"interruption": self._review} if self._review else {}),
             **({"stopping": True} if self._stopping else {}),
         }
@@ -589,9 +1150,23 @@ class ContinuousPlan:
             return self._view(), list(self.history)
 
     def submit(self, version: int, turn: int, code: str, *, progress=None) -> str:
-        """Accept only updates generated against the current execution boundary."""
+        """Edit the current unclaimed tail under the executor lock."""
         with self.cv:
-            if version != self.version or self.closed or self.stop.is_set():
+            if (
+                self.profile.refresh_on_completion
+                and version != self.version
+                and not self.closed
+                and not self.stop.is_set()
+                and isinstance(code, str)
+                and code.strip() in {"KEEP", "keep"}
+            ):
+                metrics.log(
+                    "late_keep", turn=turn, submitted=version, current=self.version
+                )
+                return "keep"
+            if self.closed or self.stop.is_set():
+                return "closed" if self.profile.live_edits else "stale"
+            if not self.profile.live_edits and version != self.version:
                 metrics.log(
                     "plan_stale",
                     turn=turn,
@@ -602,11 +1177,15 @@ class ContinuousPlan:
                 return "stale"
             if self._stopping:
                 return "stopping"
-            if self._review and version != self._review_frame:
+            if self._review and (
+                self._review_frame is None or version < self._review_frame
+            ):
                 return "awaiting_observation"
             try:
                 directive = code.strip()
                 if directive.startswith("# INTERRUPT"):
+                    if not self.profile.interrupt:
+                        return "invalid"
                     return self._request_interrupt(turn, code, progress or {})
                 if directive.startswith("# CONFIRM"):
                     if directive != "# CONFIRM" or not self._review:
@@ -617,30 +1196,100 @@ class ContinuousPlan:
                 mode, lines = parse(code)
                 if mode == "keep":
                     return mode
+                if self.profile.visual_dedup and lines and self.running:
+                    dz = hover_replay(self.current_action, code)
+                    if dz is not None:
+                        # Never splice a descent calculated from the discarded height.
+                        self.message = (
+                            "Rejected duplicate approach. Pending unchanged. Use the running endpoint "
+                            "and recompute any dependent steps after the receipt. KEEP if uncertain."
+                        )
+                        metrics.log("hover_replay", turn=turn, delta_m=dz, mode=mode)
+                        return "keep"
+                if self.profile.compare_translation and lines:
+                    score = compare_update(
+                        self.running,
+                        self.current_action,
+                        self.completed_actions,
+                        [stmt for _, stmt in self.pending],
+                        mode,
+                        code,
+                        fine_adjustment_m=self.profile.fine_adjustment_m,
+                    )
+                    if not score or not score["similar"]:
+                        score = (
+                            _within_update(
+                                lines, fine_adjustment_m=self.profile.fine_adjustment_m
+                            )
+                            or score
+                        )
+                    if self._joined and not (score and score["similar"]):
+                        candidate = _literal_action(_boundary_action(code))
+                        for label, xyz in self._joined["segments"].items():
+                            match = translation_similarity(
+                                ("move_delta", {"delta_xyz": xyz}),
+                                candidate,
+                                fine_adjustment_m=self.profile.fine_adjustment_m,
+                            )
+                            if match and match["similar"]:
+                                score = {"origin": label, **match}
+                                break
+                    if score:
+                        metrics.log(
+                            "translation_comparison",
+                            turn=turn,
+                            mode=mode,
+                            version=version,
+                            **score,
+                        )
+                        if score["similar"]:
+                            self.message = (
+                                f"Rejected {mode}: move_delta {score['after']} m resembles "
+                                f"{score['origin']} move_delta {score['before']} m "
+                                f"(cosine={score['cosine']:.3f}, ratio={score['ratio']:.3f}). "
+                                "Queue unchanged. KEEP or submit a distinct step. "
+                                "For another similar move, wait for completion and reobserve."
+                            )
+                            return "keep"
                 if (
-                    self.running
+                    not self.profile.live_edits
+                    and self.running
                     and lines
                     and same_call(self.running, "\n".join(lines), self.current_action)
                 ):
+                    metrics.log("same_call_match", turn=turn, origin="running")
                     # Never splice a guarded block. Preserve the existing queue
                     # unless an entire, identical leading statement can be skipped.
                     if len(lines) == 1 or self.running != lines[0]:
+                        if self.profile.replay_feedback:
+                            self.message = (
+                                "Rejected replay of the active call. The host is already executing it. "
+                                'Output only a distinct next step, or python(code="KEEP") if waiting for evidence.'
+                            )
                         return "keep"
                     lines = lines[1:]
                     if same_call(self.running, "\n".join(lines), self.current_action):
                         return "keep"
                 if (
-                    mode == "append"
+                    not self.profile.live_edits
+                    and mode == "append"
                     and self.pending
                     and lines
                     and same_call(self.pending[-1][1], "\n".join(lines), append=True)
                 ):
+                    metrics.log("same_call_match", turn=turn, origin="pending")
                     return "keep"
                 tail = (self.pending if mode == "append" else []) + [
                     (turn, line) for line in lines
                 ]
-                if lines and (
-                    pair := _repeated_descent(self.running, self.current_action, tail)
+                if (
+                    self.profile.descent_check
+                    and lines
+                    and (
+                        pair := _repeated_descent(
+                            self.running, self.current_action, tail
+                        )
+                    )
                 ):
                     metrics.log(
                         "duplicate_descent",
@@ -655,25 +1304,62 @@ class ContinuousPlan:
                         "wait for completion and reobserve."
                     )
                     return "keep"
-                if lines and [line for _, line in tail] == [
-                    line for _, line in self.pending
-                ]:
+                if (
+                    not self.profile.live_edits
+                    and lines
+                    and [line for _, line in tail] == [line for _, line in self.pending]
+                ):
                     return "keep"
             except (SyntaxError, ValueError, OverflowError, RecursionError) as exc:
                 self.message = str(exc)
                 return "invalid"
             if self._review and lines:
                 prev = self._review["action"]
-                if not prev["arguments"].get("target") and same_call(
-                    "pass", code, prev
+                if (
+                    not self.profile.live_edits
+                    and not prev["arguments"].get("target")
+                    and same_call("pass", code, prev)
                 ):
                     return "keep"
                 self._review = None
+            if self._locate_job and (not tail or self._locate_job[0][1] != tail[0][1]):
+                self._locate_job[1].cancel()
+                self._locate_job = None
             self.pending = tail
             self.message = ""
             self._save(mode)
+            self._try_extend(progress)
             self.cv.notify()
             return mode
+
+    def _remember_values(self, source, succeeded):
+        """Only track completed, simple literal assignments across plain tool calls."""
+        if not succeeded:
+            self._known.clear()
+            return
+        for stmt in ast.parse(source).body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                name = stmt.targets[0].id
+                self._known.pop(name, None)
+                try:
+                    value = ast.literal_eval(stmt.value)
+                except (ValueError, TypeError):
+                    pass
+                else:
+                    self._known[name] = value
+                    continue
+            if (
+                isinstance(stmt, (ast.Expr, ast.Assign))
+                and isinstance(stmt.value, ast.Call)
+                and _robot_calls(stmt) == [stmt.value]
+                and _literal_action(stmt.value)
+            ):
+                continue
+            self._known.clear()
 
     def _run(self):
         try:
@@ -695,7 +1381,19 @@ class ContinuousPlan:
                     )
                     self._save("claim")
                 metrics.executing_turn = turn
-                result = self.toolkit.execute_tool("python", {"code": self.running})
+                # Joined statements share the actual path receipt. Bind it in
+                # the sandbox before a subsequent statement reads its result.
+                code = self.running
+                if self._bindings:
+                    code = (
+                        "".join(
+                            f"{key} = {value}\n"
+                            for key, value in self._bindings.items()
+                        )
+                        + code
+                    )
+                    self._bindings.clear()
+                result = self.toolkit.execute_tool("python", {"code": code})
                 meta = self.toolkit.last_cell_result or result.data
                 calls = self.toolkit.last_cell_calls
                 with self.cv:
@@ -706,6 +1404,11 @@ class ContinuousPlan:
                             "cell_id": f"cell_{n:06d}",
                             "planner_turn": turn,
                             "code": self.running,
+                            **(
+                                {"joined_translation": self._joined}
+                                if self._joined
+                                else {}
+                            ),
                             "calls": calls,
                             "primitive_call_count": len(calls),
                             "exception": meta.get("exception"),
@@ -715,6 +1418,35 @@ class ContinuousPlan:
                             "elapsed_s": meta.get("elapsed_s", 0.0),
                         }
                     )
+                    if self.profile.live_edits:
+                        self._remember_values(
+                            self.running,
+                            not (
+                                self._stopping
+                                or result.is_error
+                                or meta.get("exception")
+                                or any(failed(c) for c in calls)
+                            ),
+                        )
+                    if self.profile.compare_translation and self.message.startswith(
+                        "Rejected "
+                    ):
+                        self.message = ""
+                    if (
+                        self._joined
+                        and self._joined.get("bindings")
+                        and calls
+                        and not self._stopping
+                    ):
+                        # Only plain JSON data, never source from the policy or a tool.
+                        literal = repr(
+                            json.loads(json.dumps(calls[-1]["result"], allow_nan=False))
+                        )
+                        self._bindings = dict.fromkeys(
+                            self._joined["bindings"], literal
+                        )
+                    self._joined = None
+                    self._locate_job = None
                     self.running = None
                     self.current_action = None
                     self.completed_actions = []
@@ -786,7 +1518,12 @@ class ContinuousPlan:
                     # Never replay old motion. Prepare a new live observation
                     # when the queue drains, while the old inference finishes.
                     if (
-                        self._observe
+                        self.profile.idle_capture
+                        and (
+                            not self.profile.parallel_capture
+                            or self.profile.refresh_on_completion
+                        )
+                        and self._observe
                         and not self.pending
                         and not self.closed
                         and not self.drain
@@ -795,11 +1532,21 @@ class ContinuousPlan:
                         and not meta.get("exception")
                         and not any(failed(c) for c in calls)
                     ):
-                        self._idle_frame = (
-                            self.version,
-                            time.monotonic(),
-                            self._camera.submit(self._observe),
-                        )
+                        if self.profile.refresh_on_completion:
+                            # An inference that spans a receipt has already started
+                            # its read. Replace it with a post-receipt pair on the
+                            # same single-thread executor; never overlap camera RPCs.
+                            if self._ahead is not None:
+                                self._ahead.cancel()
+                                self._ahead = None
+                            self.start_capture()
+                            metrics.log("receipt_capture", cell=n, version=self.version)
+                        else:
+                            self._idle_frame = (
+                                self.version,
+                                time.monotonic(),
+                                self._camera.submit(self._observe),
+                            )
                     self.cv.notify_all()
                     if self.closed:
                         return
@@ -828,6 +1575,7 @@ class ContinuousPlan:
         if self.running:
             self.toolkit.cancel_active_and_wait()
         self.thread.join()
+        self._vision.shutdown(wait=True, cancel_futures=True)
         self._camera.shutdown(wait=True, cancel_futures=True)
         try:
             if hasattr(self.toolkit, "set_act_step_hooks"):

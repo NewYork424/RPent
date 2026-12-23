@@ -209,9 +209,11 @@ def test_rgbd_wire():
 
 
 @pytest.mark.parametrize(
-    "overlap,success", [(True, True), (False, True), (True, False)]
+    "overlap,success,compact",
+    [(True, True, False), (False, True, False), (True, False, False),
+     (True, True, True), (True, False, True)]
 )
-def test_endpoint_preview(overlap, success):
+def test_endpoint_preview(overlap, success, compact):
     """Prefetch once per confirmed action and refresh calibration on change."""
     ready = threading.Event()
     arm = Mock()
@@ -220,6 +222,7 @@ def test_endpoint_preview(overlap, success):
         "command_completed": True,
         "target_reached": success,
     }
+    arm.get_robot_state.return_value = {"raw_base_state": {"gripper_open": True}}
     arm.get_camera_meta.return_value = {"fx": 503}
 
     def capture():
@@ -239,11 +242,16 @@ def test_endpoint_preview(overlap, success):
         rpc = WorkerClient(path)
         with ThreadPoolExecutor(1) as executor:
             job = executor.submit(
-                serve, channel, worker, NativeFacade(arm), overlap=overlap
+                serve, channel, worker, NativeFacade(arm), overlap=overlap,
+                state_receipts=compact,
             )
             try:
-                rpc.call("env.move_delta", kwargs={"delta_xyz": [0, 0, 0]}, timeout_s=3)
-                if overlap and success:
+                receipt = rpc.call("env.move_delta", kwargs={"delta_xyz": [0, 0, 0]}, timeout_s=3)
+                if compact and success:
+                    assert receipt["_endpoint_state"] == arm.get_robot_state.return_value
+                else:
+                    assert "_endpoint_state" not in receipt
+                if overlap and success and not compact:
                     assert ready.wait(2)
                 else:
                     assert not ready.is_set()
@@ -261,6 +269,8 @@ def test_endpoint_preview(overlap, success):
                 assert arm.get_observation.call_count == 3
                 assert arm.get_camera_meta.call_count == 3
                 if overlap and success:
+                    if compact:
+                        arm.get_robot_state.side_effect = RuntimeError("sample failed")
                     ready.clear()
                     rpc.call(
                         "env.move_delta", kwargs={"delta_xyz": [0, 0, 0]}, timeout_s=3
@@ -534,3 +544,175 @@ def test_ground_prefetch_validates_execution_image_and_depth(monkeypatch):
         assert check()[1] == "expired"
     finally:
         tracker.close()
+
+
+@pytest.mark.parametrize("group", list("ABCDEFGHIJKLMNOPQRSTUVWX"))
+def test_ablation_worker(group, monkeypatch):
+    monkeypatch.setattr(cloud.metrics, "path", "/tmp/episode/edge.jsonl")
+    monkeypatch.setenv("FRANKA_COLD_TRIAL", "1")
+    args = parse_args(
+        ["--worker", "gpu", "--franka-task", "trial", "--ablation", group]
+    )
+    cmd = worker_command(args, "/env.sock")
+    assert ("--async-observer" in cmd) == (group == "B")
+    assert ("--observer-mid-act-poll-interval-s" in cmd) == (group == "B")
+    assert args.continuous_planner == (group not in "AB")
+    assert f"RPENT_ABLATION={group}" in cmd
+    assert cmd.count(f"RPENT_CONTINUOUS_PLANNER={int(group not in 'AB')}") == 1
+    assert cmd[cmd.index("--max-tokens") + 1] == "144"
+    assert "rpent.cold_trial" in cmd
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--async-observer",
+        "--no-async-observer",
+        "--continuous-planner",
+        "--no-observer-mid-act",
+    ],
+)
+def test_ablation_conflict(flag):
+    with pytest.raises(SystemExit):
+        parse_args(
+            ["--worker", "gpu", "--franka-task", "trial", "--ablation", "B", flag]
+        )
+
+
+@pytest.mark.parametrize("group", ["T", "U", "V", "W", "X"])
+def test_t_stream_latest_receipt_and_disconnect(monkeypatch, group):
+    import time
+    from contextlib import ExitStack
+
+    from robots.franka.prompt_bundle import code_system_prompt
+    from rpent.stateless.ablation import PROFILES
+
+    monkeypatch.setenv("RPENT_ABLATION", group)
+    monkeypatch.setenv("RPENT_VIDEO_HZ", "8")
+    profile = PROFILES[group]
+    assert profile.video_hz == 8 and not any(
+        (
+            profile.specialized,
+            profile.parallel_capture,
+            profile.idle_capture,
+            profile.prefetch,
+        )
+    )
+    ground = Mock()
+    ground.name = "ground"
+    prompt = code_system_prompt(
+        {"planner": "stateless", "_stateless_robot_tools": [ground]}
+    )
+    assert "before lifting" not in str(prompt.sections)
+    assert "VISUAL TARGETS" in prompt.sections
+    assert "pregrasp" not in str(prompt.sections)
+    arm, worker = Mock(), Mock()
+    worker.poll.return_value = None
+    worker.wait.return_value = 0
+    count = 0
+
+    def read():
+        nonlocal count
+        count += 1
+        rgb = np.full((32, 32, 3), count, np.uint8)
+        return {"main_images": rgb, "extra_view_images": rgb[None]}
+
+    arm.cameras.live_frames.side_effect = read
+    arm.get_robot_state.side_effect = lambda **kw: {
+        "sample": count,
+        "raw_base_state": {"motion_id": 1, "tcp_pose": [count, 0, 0]},
+    }
+    arm.move_delta.return_value = {"ok": True}
+    with ExitStack() as stack:
+
+        def relay():
+            proc = stack.enter_context(
+                subprocess.Popen(
+                    [sys.executable, "-m", "robots.franka.native.stream"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                )
+            )
+            return proc, proc.stdout.readline().decode().strip().split(" ", 1)[1]
+
+        ctrl, path = relay()
+        image, images = relay()
+        monkeypatch.setenv("RPENT_IMAGE_SOCKET", images)
+        rpc = WorkerClient(path)
+        pool = stack.enter_context(ThreadPoolExecutor(1))
+        future = pool.submit(
+            serve,
+            ctrl,
+            worker,
+            NativeFacade(arm),
+            image_channel=image,
+            video_hz=8,
+            motion_context=profile.motion_context,
+        )
+
+        def frame():
+            r = rpc.call(
+                "env.get_live_frames",
+                kwargs={"planner_frame": True, "tracking": False},
+                timeout_s=2,
+            )
+            idx = r["planner_state"]["sample"]
+            if profile.motion_context:
+                samples = r["planner_state"]["raw_base_state"]["tcp_samples"]
+                assert samples[-1][1][0] == idx
+                assert len(samples) == min(idx, 5)
+            assert (
+                r["main_images"][0, 0, 0] == idx == r["extra_view_images"][0, 0, 0, 0]
+            )
+            return idx
+
+        try:
+            first = frame()
+            time.sleep(0.42)
+            buffered = rpc.video_latest[0]
+            assert buffered > rpc.video_floor
+            rpc.call("env.move_delta", kwargs={"delta_xyz": [0, 0, 0]})
+            assert rpc.video_floor < buffered
+            latest = frame()
+            assert latest >= first + 2
+            assert arm.move_delta.call_count == 1
+            assert frame() > latest
+        finally:
+            rpc.close()
+        assert future.result(timeout=5) == 0
+
+
+def test_video_window_recovers_after_slow_ack():
+    window = cloud._VideoWindow()
+    window.pending[1] = 0
+    assert window.ready(125_000_000)
+    assert not window.ready(250_000_000)
+    window.ack(1, 1_230_000_000)
+    assert window.ready(1_250_000_000)
+    for seq in range(2, 5):
+        start = seq * 1_000_000_000
+        window.pending[seq] = start
+        assert not window.ready(start + 10)
+        window.ack(seq, start + 140_000_000)
+    window.pending[5] = 5_000_000_000
+    assert window.ready(5_125_000_000)
+
+
+def test_video_age_is_telemetry_only_and_no_duplicate_reads(monkeypatch):
+    rpc = WorkerClient.__new__(WorkerClient)
+    rpc.video_origin = rpc.video_floor = 0
+    rpc._closed = False
+    rpc.video_ready = threading.Condition()
+    rpc.video_latest = (1, 1, {"ok": True, "result": {"idx": 1}})
+    from robots.franka.native import stream
+
+    clock = Mock(monotonic_ns=Mock(return_value=3_500_000_000))
+    monkeypatch.setattr(stream, "time", clock)
+    assert rpc._latest_video(10) == {"idx": 1}
+
+    def no_data(timeout):
+        clock.monotonic_ns.return_value += int(timeout * 1e9)
+
+    monkeypatch.setattr(rpc.video_ready, "wait", no_data)
+    with pytest.raises(TimeoutError, match="No new RGB"):
+        rpc._latest_video(10)

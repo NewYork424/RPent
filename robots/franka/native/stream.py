@@ -41,6 +41,11 @@ class WorkerClient(RpcClient):
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.connect(path)
         self.lock = threading.Lock()
+        self.video_enabled = os.getenv("RPENT_VIDEO_HZ") == "8"
+        self.video_ready = threading.Condition(self.lock)
+        self.video_latest = None
+        self.video_floor = 0
+        self.video_origin = None
         self.pending = {}
         self.seq = 0
         self.preview = None
@@ -65,6 +70,21 @@ class WorkerClient(RpcClient):
             with sock.makefile("rb") as reader:
                 while True:
                     seq, response = wire.FULL.receive(reader)
+                    if "_video_ns" in response:
+                        stamp = response.pop("_video_ns")
+                        with self.video_ready:
+                            if self._closed:
+                                return
+                            self.sock.sendall(
+                                json.dumps([0, "bench.ack", [seq], {}]).encode() + b"\n"
+                            )
+                            if (
+                                self.video_latest is None
+                                or stamp > self.video_latest[0]
+                            ):
+                                self.video_latest = (stamp, seq, response)
+                                self.video_ready.notify_all()
+                        continue
                     if metrics.path:
                         response["_bench_seq"] = seq
                         if response.pop("_bench_ack", False):
@@ -115,9 +135,49 @@ class WorkerClient(RpcClient):
                 if not future.done():
                     future.set_exception(ConnectionError("Franka channel closed"))
             self.pending.clear()
+            if hasattr(self, "video_ready"):
+                self.video_ready.notify_all()
+
+    def _latest_video(self, timeout_s):
+        """One consumer. Read the newest unseen pair independently of action receipts."""
+        started = time.monotonic_ns()
+        # Allow a congested stream to drain within the caller's RPC budget.
+        # Age is telemetry only. The timeout applies to absence of new frames.
+        deadline = started + int((timeout_s or 10.0) * 1e9)
+        if self.video_origin is None:
+            # Clock offset lower bound: the edge received this after we sent it.
+            hello = self.call("video.start", timeout_s=2)
+            self.video_origin = started - hello["edge_ns"]
+        with self.video_ready:
+            while not self._closed:
+                now = time.monotonic_ns()
+                if self.video_latest is not None:
+                    stamp, seq, response = self.video_latest
+                    age = now - (self.video_origin + stamp)
+                    if stamp > self.video_floor:
+                        self.video_floor = stamp
+                        break
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise TimeoutError("No new RGB/state pair received from 8 Hz video")
+                self.video_ready.wait(remaining / 1e9)
+            else:
+                raise ConnectionError("Franka video disconnected")
+        metrics.local.frame = metrics.planner_frame = seq
+        metrics.log(
+            "video_read", seq=seq, age_upper_s=age / 1e9, wait_s=(now - started) / 1e9
+        )
+        return _from_json(check_response(response, "env.get_live_frames"))
 
     def call(self, method, args=(), kwargs=None, *, timeout_s=None):
         """Submit one RPC. An ambiguous timeout ends the session."""
+        if (
+            method == "env.get_live_frames"
+            and (kwargs or {}).get("planner_frame")
+            and not kwargs.get("tracking")
+            and self.video_enabled
+        ):
+            return self._latest_video(timeout_s)
         future = None
         start = time.monotonic_ns()
         preview_used = False
@@ -176,7 +236,8 @@ class WorkerClient(RpcClient):
             ) and response.get("ok"):
                 metrics.local.frame = seq
                 if (kwargs or {}).get("planner_frame"):
-                    metrics.planner_frame = seq
+                    if not getattr(metrics.local, "speculative", False):
+                        metrics.planner_frame = seq
                 elif method == "env.get_observation":
                     metrics.last_full = seq
         if response.get("preview"):

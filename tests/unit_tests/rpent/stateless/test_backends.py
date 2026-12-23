@@ -2533,3 +2533,38 @@ def test_python_tool_schema_omits_max_length_while_host_enforces_byte_limit() ->
 
     with pytest.raises(ValueError, match="64 KiB"):
         validate_program({"code": "a" * (MAX_SOURCE_BYTES + 1)})
+
+
+@pytest.mark.parametrize(
+    "text,reason,wrong_tool,accept",
+    [
+        ("# KEEP", "stop", False, True),
+        (" KEEP\n", "stop", False, True),
+        ("# KEEP", "length", False, False),
+        ("# KEEP", "stop", True, False),
+        ("# KEEP\nrobo.finish()", "stop", False, False),
+        ("", "stop", False, False),
+        ("# CLEAR", "stop", False, False),
+    ],
+)
+def test_continuous_text_keep(text, reason, wrong_tool, accept):
+    from rpent.stateless.loop import _continuous_keep
+
+    parts = [TextPart(text)]
+    if wrong_tool:
+        parts.append(ToolCallPart(tool_name="other", args={}))
+    response = ModelResponse(parts=parts, finish_reason=reason)
+    backend = ApiStatelessBackend(model=_ScriptedModel([response]))
+    try:
+        raw = backend.submit_turn(
+            turn=60, next_cell_index=9, system_prompt="SYS", user_text="{}", images=[]
+        )
+    finally:
+        backend.close()
+    assert raw.status == "no_code" and raw.code is None
+    result = _continuous_keep(raw)
+    if accept:
+        assert result.code == "KEEP" and result.error is None
+        assert result.metadata["plain_text_keep"]
+    else:
+        assert result is raw

@@ -31,4 +31,6 @@ def _profile(rgb: Jpeg) -> ArrayWire:
 
 
 FULL = _profile(Jpeg(quality=95, subsampling=0))
+# Preserve planner pixel coordinates while reducing continuous RGB traffic.
+VIDEO = _profile(Jpeg(quality=85, subsampling=2))
 LIVE = _profile(Jpeg(quality=85, subsampling=2, max_side=336))

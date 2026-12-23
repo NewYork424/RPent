@@ -25,8 +25,10 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
@@ -36,6 +38,7 @@ from robots.franka.native import wire
 from robots.franka.native.server import open_native
 from rpent import experiment_metrics as metrics
 from rpent.session import EnvState
+from rpent.stateless.ablation import PROFILES
 from rpent.utils.rpc.http_rpc import _from_json, _NumpyEncoder
 from rpent.utils.rpc.rpc_facade import make_error_response
 
@@ -87,9 +90,18 @@ def worker_command(args, path):
         ]
     if metrics.path and os.getenv("FRANKA_COLD_TRIAL") == "1":
         command[4:6] = ["-m", "rpent.cold_trial"]
-    if args.continuous_planner:
+    if args.continuous_planner or args.ablation:
         command.extend(["--no-code-explanation", "--max-tokens", "144"])
+    if args.continuous_planner and not args.ablation:
         command = ["env", "RPENT_CONTINUOUS_PLANNER=1", *command]
+    if args.ablation:
+        command = [
+            "env",
+            "RPENT_ABLATION=" + args.ablation,
+            "RPENT_VIDEO_HZ=" + str(PROFILES[args.ablation].video_hz),
+            "RPENT_CONTINUOUS_PLANNER=" + str(int(args.continuous_planner)),
+            *command,
+        ]
     return command
 
 
@@ -167,6 +179,19 @@ class EdgeFrames:
                 self.state.save(name, array, step=idx)
             self.state.save("camera_meta.json", meta, step=idx)
             self.state.save("robot.json", robot, step=idx)
+        if getattr(self, "anchors", None) is not None:
+            from .anchors import Frame
+
+            self.anchors.seed(
+                idx,
+                Frame(
+                    metrics.local.frame_ns,
+                    obs["extra_view_images"][0],
+                    depths["camera_depth.npy"],
+                    meta,
+                    True,
+                ),
+            )
         obs.update(edge_frame=idx, edge_depths=list(depths), paired_state=robot)
         if seq < 0:
             self.endpoint = (started, obs)
@@ -280,7 +305,45 @@ class EdgeFrames:
         ).to_dict()
 
 
-def serve(channel, worker, facade, *, overlap=True, image_channel=None, edge=None):
+class _VideoWindow:
+    """Bound video backlog independently of motion and depth requests."""
+
+    def __init__(self):
+        self.pending = {}
+        self.limit = 2
+        self.fast = 0
+
+    def ready(self, now):
+        if self.pending and now - min(self.pending.values()) >= 250_000_000:
+            self.limit, self.fast = 1, 0
+        return len(self.pending) < self.limit
+
+    def ack(self, seq, now):
+        start = self.pending.pop(seq, None)
+        if start is None:
+            return
+        elapsed = now - start
+        if elapsed >= 250_000_000:
+            self.limit, self.fast = 1, 0
+        elif self.limit == 1:
+            self.fast = self.fast + 1 if elapsed < 200_000_000 else 0
+            if self.fast >= 3:
+                self.limit, self.fast = 2, 0
+
+
+def serve(
+    channel,
+    worker,
+    facade,
+    *,
+    overlap=True,
+    image_channel=None,
+    edge=None,
+    otg=False,
+    video_hz=0,
+    motion_context=False,
+    state_receipts=False,
+):
     """Dispatch ordinary calls in order, with independent observation and stop lanes."""
     write_lock = threading.Lock()
     image_lock = threading.Lock()
@@ -288,6 +351,9 @@ def serve(channel, worker, facade, *, overlap=True, image_channel=None, edge=Non
     closing = threading.Event()
 
     last_meta = None
+    video_thread = None
+    window = _VideoWindow()
+    video_lock = threading.Lock()
 
     def send(payload, seq=None):
         if seq is not None and image_channel is not None:
@@ -324,6 +390,59 @@ def serve(channel, worker, facade, *, overlap=True, image_channel=None, edge=Non
             bytes=len(data),
         )
         return data
+
+    def video():
+        """Send paired RGB/state on the image lane. Drop ticks under backpressure."""
+        trail = deque(maxlen=5)
+        last_motion = None
+        period = 1 / video_hz
+        due = time.monotonic()
+        seq = 1_000_000_000
+        try:
+            while not closing.wait(max(0, due - time.monotonic())):
+                due += period
+                if due <= time.monotonic():
+                    due = time.monotonic() + period
+                with video_lock:
+                    if not window.ready(time.monotonic_ns()):
+                        metrics.log("video_drop", reason="in_flight")
+                        continue
+                metrics.local.frame_ns = None
+                before = time.monotonic_ns()
+                rgb = facade._dispatch("env.get_live_frames", (), {})
+                stamp = metrics.local.frame_ns or before
+                sample_ns = time.monotonic_ns()
+                state = facade._backend.get_robot_state(planner=True)
+                if motion_context:
+                    raw = state["raw_base_state"]
+                    mid = raw.get("motion_id")
+                    if mid != last_motion:
+                        trail.clear()
+                        last_motion = mid
+                    if mid is not None:
+                        trail.append((sample_ns, list(raw["tcp_pose"][:3])))
+                        raw["tcp_samples"] = list(trail)
+                if closing.is_set():
+                    return
+                seq += 1
+                metrics.local.frame_ns = stamp
+                payload = pack(
+                    seq,
+                    "env.get_live_frames",
+                    wire.VIDEO,
+                    {
+                        "ok": True,
+                        "_video_ns": stamp,
+                        "result": {**rgb, "planner_state": state},
+                    },
+                )
+                with video_lock:
+                    window.pending[seq] = time.monotonic_ns()
+                send(payload, seq)
+        except Exception as exc:
+            if not closing.is_set():
+                metrics.log("video_error", error=str(exc))
+                failed.set()
 
     def observation(seq, reuse_id=None):
         nonlocal last_meta
@@ -398,7 +517,11 @@ def serve(channel, worker, facade, *, overlap=True, image_channel=None, edge=Non
             tracking = (
                 planner_frame and kwargs.pop("tracking", False) and edge is not None
             )
-            if tracking:
+            if method == "edge.extend_translation":
+                if not otg or args:
+                    raise ValueError("Continuous translation disabled")
+                result = facade._backend.extend_translation(**kwargs)
+            elif tracking:
                 try:
                     result = edge.tracking_frame(facade._backend, seq)
                 except Exception as exc:
@@ -473,7 +596,19 @@ def serve(channel, worker, facade, *, overlap=True, image_channel=None, edge=Non
                     for k in ("aborted", "interrupted", "recovery", "error")
                 )
             ):
-                response["preview"] = True
+                if state_receipts:
+                    # Video already runs independently. Return measured feedback
+                    # without scheduling another RGB-D capture on the action lane.
+                    try:
+                        measured = facade._backend.get_robot_state()
+                    except Exception as exc:
+                        # Preserve the action result; use normal full capture.
+                        metrics.log("receipt_state_error", seq=seq, error=str(exc))
+                        response["preview"] = True
+                    else:
+                        response["result"] = {**result, "_endpoint_state": measured}
+                else:
+                    response["preview"] = True
             codec = (
                 wire.LIVE
                 if method == "env.get_live_frames" and not planner_frame
@@ -493,7 +628,8 @@ def serve(channel, worker, facade, *, overlap=True, image_channel=None, edge=Non
                 start_ns=started,
                 error=type(exc).__name__,
             )
-            send(wire.FULL.encode(seq, make_error_response(exc)))
+            error = make_error_response(exc)
+            send(wire.FULL.encode(seq, error))
             return
         send(payload, seq if method in {"env.get_live_frames", "edge.depth"} else None)
         # Start capturing at the confirmed endpoint while the worker processes
@@ -508,6 +644,7 @@ def serve(channel, worker, facade, *, overlap=True, image_channel=None, edge=Non
         ThreadPoolExecutor(1) as actions,
         ThreadPoolExecutor(1) as frames,
         ThreadPoolExecutor(1) as stops,
+        ThreadPoolExecutor(1) as extensions,
     ):
         try:
             while (
@@ -531,11 +668,31 @@ def serve(channel, worker, facade, *, overlap=True, image_channel=None, edge=Non
                     if method == "relay.closed" and seq == 0:
                         closing.set()
                         break
+                    if (
+                        method == "video.start"
+                        and video_hz
+                        and image_channel is not None
+                    ):
+                        send(
+                            wire.FULL.encode(
+                                seq, {"ok": True, "result": {"edge_ns": received}}
+                            )
+                        )
+                        if video_thread is None:
+                            video_thread = threading.Thread(
+                                target=video, name="planner-video", daemon=True
+                            )
+                            video_thread.start()
+                        continue
                     if method == "bench.ack" and seq == 0:
+                        if video_hz:
+                            with video_lock:
+                                window.ack(args[0], received)
                         metrics.log("ack", seq=args[0], received_ns=received)
                         continue
                     pool = {
                         "env.abort_motion": stops,
+                        "edge.extend_translation": extensions,
                         "env.get_live_frames": frames,
                         "edge.track_project": frames,
                     }.get(method, actions)
@@ -545,6 +702,8 @@ def serve(channel, worker, facade, *, overlap=True, image_channel=None, edge=Non
         finally:
             closing.set()
             facade._backend.abort_motion()
+            if video_thread is not None:
+                video_thread.join()
             facade._backend.shutdown()
             if not eof and channel.poll() is None:
                 try:
@@ -581,6 +740,11 @@ def parse_args(argv=None):
         default=Path("logs") / datetime.now().strftime("%Y%m%d-%H%M%S_franka_native"),
     )
     parser.add_argument("--ruainfer-url", default="http://127.0.0.1:8080")
+    parser.add_argument(
+        "--ablation",
+        choices=tuple(PROFILES),
+        help="Select a fixed experiment profile instead of manual planner flags",
+    )
     parser.add_argument("--continuous-planner", action="store_true")
     parser.add_argument("--franka-task", required=True)
     parser.add_argument("--franka-record-femto", action="store_true")
@@ -602,7 +766,29 @@ def parse_args(argv=None):
         action=argparse.BooleanOptionalAction,
         default=True,
     )
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if args.ablation:
+        profile = PROFILES[args.ablation]
+        if any(
+            flag in argv
+            for flag in (
+                "--continuous-planner",
+                "--async-observer",
+                "--no-async-observer",
+                "--observer-mid-act",
+                "--no-observer-mid-act",
+            )
+        ):
+            parser.error("--ablation controls planner and observer settings")
+        if (
+            not args.franka_observation_overlap
+            or args.observer_mid_act_poll_interval_s != 0.1
+            or args.observer_mid_act_min_steps != 1
+        ):
+            parser.error("--ablation requires default overlap and polling settings")
+        args.continuous_planner = profile.continuous
+        args.async_observer = profile.observer
     if args.continuous_planner and args.async_observer:
         parser.error("Continuous planning requires --no-async-observer")
     if not args.worker or args.worker.startswith("-") or not args.franka_task.strip():
@@ -637,6 +823,8 @@ def main():
     args = parse_args()
     metrics.log(
         "config",
+        ablation=args.ablation,
+        conditions=asdict(PROFILES[args.ablation]) if args.ablation else None,
         continuous_planner=args.continuous_planner,
         async_observer=args.async_observer,
         mid_act=args.async_observer and args.observer_mid_act,
@@ -680,17 +868,42 @@ def main():
             mode = os.environ.get(
                 "RPENT_TRACKING", "prefetch" if args.continuous_planner else "off"
             )
+            if args.ablation:
+                mode = "prefetch" if PROFILES[args.ablation].prefetch else "off"
             if mode not in {"off", "shadow", "prefetch"}:
                 raise ValueError("RPENT_TRACKING must be off, shadow or prefetch")
             command = ["env", "RPENT_TRACKING=" + mode, *command]
             edge = EdgeFrames(
                 args.output_dir / "edge_depth",
-                reuse=os.getenv("RPENT_ENDPOINT_REUSE") == "1",
+                reuse=not args.ablation and os.getenv("RPENT_ENDPOINT_REUSE") == "1",
             )
             metrics.log("experiment", tracking=mode, endpoint_reuse=edge.allow_reuse)
+        anchor_mode = args.ablation and PROFILES[args.ablation].anchors
+        if anchor_mode:
+            from .anchors import Anchors, Segmenter, server_command
+
+            segment = Segmenter(
+                stack.enter_context(ssh(args, server_command(), terminal=False))
+            )
+            stack.callback(segment.close)
         print(f"Franka hardware logs: {args.output_dir.resolve()}")
         facade = stack.enter_context(open_native(args))
+        if args.ablation and PROFILES[args.ablation].live_edits:
+            facade._backend.waypoint_queue = True
+            facade._backend.config["gripper_speed_register"] = PROFILES[
+                args.ablation
+            ].gripper_speed
+        if anchor_mode:
+            anchors = Anchors(
+                segment, facade._backend.cameras, PROFILES[args.ablation].local_roi
+            )
+            edge.anchors = facade._backend.anchors = anchors
+            stack.callback(anchors.close)
+            anchors.start()
         worker = stack.enter_context(ssh(args, command, terminal=True))
+        facade._backend.otg_enabled = bool(
+            args.ablation and PROFILES[args.ablation].otg
+        )
         return serve(
             channel,
             worker,
@@ -698,6 +911,10 @@ def main():
             overlap=args.franka_observation_overlap,
             image_channel=image_channel,
             edge=edge,
+            otg=bool(args.ablation and PROFILES[args.ablation].otg),
+            motion_context=bool(args.ablation and PROFILES[args.ablation].motion_context),
+            video_hz=PROFILES[args.ablation].video_hz if args.ablation else 0,
+            state_receipts=bool(args.ablation and PROFILES[args.ablation].state_receipts),
         )
 
 

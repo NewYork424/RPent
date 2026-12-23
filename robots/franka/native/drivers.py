@@ -111,7 +111,12 @@ class NoRecoveryArm(FrankyArm):
             raise ObserverStop("mid-ACT observer requested a controlled stop")
 
     def move_ee_motion(
-        self, command: np.ndarray, duration_s: float, *, holding: bool = False
+        self,
+        command: np.ndarray,
+        duration_s: float,
+        *,
+        holding: bool = False,
+        update=None,
     ) -> Any:
         """Submit the target EE pose and return settled controller state."""
         return move_cartesian(
@@ -121,6 +126,7 @@ class NoRecoveryArm(FrankyArm):
             self.check_motion_state,
             motion_log=self.motion_log,
             holding=holding,
+            update=update,
         )
 
 

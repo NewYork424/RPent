@@ -247,6 +247,34 @@ class NativeCameras:
         sampled_depth = depth[indices] if downsample_depth else depth.copy()
         return rgb[indices], sampled_depth, meta
 
+    anchor_sink = None
+
+    def anchor_frame(self):
+        # One camera owner. No wrist read or depth upload on a tracker-only tick.
+        with self.lock:
+            sink = self.anchor_sink
+            if sink is None:
+                return
+            rgb, depth, meta = self._femto(rgb_only=False)
+            rgb, depth, em = self._sample(
+                rgb,
+                depth,
+                meta["color_intrinsics"],
+                meta["color_distortion"],
+                downsample_depth=False,
+            )
+            em["offset_base_m"] = self.offset
+            sink(
+                meta["monotonic_ns"],
+                rgb,
+                depth,
+                {
+                    "observation_camera_map": {"extra_0": "external"},
+                    "cameras": {"external": em},
+                },
+                False,
+            )
+
     def live_frames(self) -> dict[str, Any]:
         """Read observer RGB from the open pipelines without replacing projection metadata."""
         with self.lock:
@@ -280,6 +308,19 @@ class NativeCameras:
                 meta["color_distortion"],
                 downsample_depth=False,
             )
+            sink = self.anchor_sink
+            if sink is not None:
+                em["offset_base_m"] = self.offset
+                sink(
+                    meta["monotonic_ns"],
+                    external,
+                    ed,
+                    {
+                        "observation_camera_map": {"extra_0": "external"},
+                        "cameras": {"external": em},
+                    },
+                    True,
+                )
             if self.fisheye is not None:
                 wrist = self._fisheye_rgb()
                 wd, wm = None, {"image_only": True}
