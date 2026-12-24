@@ -1,0 +1,4 @@
+trial,turn,cause,output_tokens,motion,step_return_after_response_ms,primitive_return_after_response_ms
+V3-action-1,297,model_returned_without_code,3,move_pose,15.6,214.2
+V3-action-2,265,model_returned_without_code,6,move_delta,60.4,260.6
+V3-action-3,466,response_truncated,144,set_gripper,15.3,216.9
