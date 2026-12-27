@@ -44,6 +44,7 @@ from rpent.cli.checkout import (
 INSTALL_SUBCOMMANDS = frozenset({"install", "list", "check", "doctor"})
 _RUNTIME_MODULES: dict[str, tuple[str, str]] = {
     "run": ("rpent.cli.main", "rpent"),
+    "tui": ("rpent.cli.terminal", "rpent tui"),
     "check-llm": ("rpent.cli.check_llm", "rpent check-llm"),
     "memory": ("rpent.cli.memory", "rpent memory"),
     "flywheel": ("rpent.cli.flywheel", "rpent flywheel"),
@@ -78,6 +79,7 @@ def _print_help() -> None:
         "\n"
         "Task & tool commands:\n"
         "  run         Run an RPent robot task or Dashboard (alias for `rpent --robot ...`)\n"
+        "  tui         Open the interactive terminal Dashboard client\n"
         "  check-llm   Verify planner LLM connectivity and credentials\n"
         "  memory      Validate, merge, or reindex local task memory\n"
         "  flywheel    Export recorded trajectories for VLA or VLM training\n"

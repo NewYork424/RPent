@@ -14,7 +14,8 @@
 
 """POSIX terminal renderer and keyboard/mouse input loop."""
 
-import base64
+from __future__ import annotations
+
 import codecs
 import io
 import keyword
@@ -27,194 +28,273 @@ import termios
 import time
 import tokenize
 import tty
-from functools import lru_cache
-from pathlib import Path
+from collections.abc import Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
 
-import cv2
 import httpx
 
 from . import client as api
 from . import kitty_view
 from . import terminal_format as run
-from .controls import Controls
+from .controls import Controls, _discard_movie_future
 from .layout import Layout
 from .media import cell_ratio, picture
 from .terminal_format import cw as width
 from .terminal_format import fit
 
 E = "\033"
-term = os.getenv("TERM", "")
 
-color = "NO_COLOR" not in os.environ
-native = (
-    os.getenv("TERM_PROGRAM") == "iTerm.app"
-    and not any(os.getenv(s) for s in ("TMUX", "STY", "SSH_CONNECTION"))
-    and not term.startswith(("screen", "tmux"))
+_SPLASH_ART: tuple[str, ...] = (
+    "  ╭╮  ",
+    "╭─╯╰─╮",
+    "╰╮∞ ╭╯",
+    " ╰──╯ ",
 )
-true = native or os.getenv("COLORTERM", "") in ("truecolor", "24bit")
-indexed = "256" in term
-mode = os.getenv("RPENT_IMAGES", "auto")
-if (
-    mode == "auto"
-    and term == "xterm-kitty"
-    and not (os.getenv("TMUX") or os.getenv("STY"))
-):
-    mode = "kitty"
-if mode == "auto":
-    mode = "iterm" if native else ("blocks" if color and (true or indexed) else "ascii")
-if mode == "blocks" and not (color and (true or indexed)):
-    mode = "ascii"
+_SS3_ARROWS: dict[str, str] = {
+    E + "OA": E + "[A",
+    E + "OB": E + "[B",
+    E + "OC": E + "[C",
+    E + "OD": E + "[D",
+}
+_KEY_TOKEN_RE = re.compile(r"\x1b\[<?[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|.", re.DOTALL)
+_PARTIAL_ESCAPE_RE = re.compile(r"(?:\x1b\[<?[0-9;]*|\x1bO)$")
 
 
-def ink(rgb, i, basic, bg=False):
-    if not color:
-        return ""
-    if true:
-        return run.col(rgb, bg)
-    if indexed:
-        return f"{E}[{48 if bg else 38};5;{i}m"
-    return f"{E}[{basic}m"
+@dataclass(frozen=True)
+class TerminalTheme:
+    """Immutable terminal capabilities and ANSI color palette for one session."""
 
+    mode: str
+    color: bool
+    truecolor: bool
+    indexed: bool
+    bg: str
+    card: str
+    composer: str
+    focus: str
+    fg: str
+    dim: str
+    rule: str
+    blue: str
+    purple: str
+    mint: str
+    accent: str
+    chip: str
+    active: str
+    reset: str
+    sand: str
+    sage: str
+    rose: str
+    soft: str
 
-bg = ink("0b0b0b", 232, 40, True)
-card = ink("161616", 234, 40, True)
-composer = ink("1e1e1e", 235, 40, True)
-focus = ink("213044", 24, 44, True)
-fg = ink("e4e4e4", 254, 37)
-dim = ink("999999", 246, 37)
-rule = ink("343434", 237, 37)
-blue = ink("80bdff", 75, 36)
-purple = ink("b4a1ff", 147, 35)
-mint = ink("69ddbb", 79, 32)
-accent = ink("263c57", 24, 44, True)
-chip = ink("24252a", 235, 40, True)
-active = ink("193931", 23, 40, True)
+    def ink(self, rgb: str, idx: int, basic: int, bg: bool = False) -> str:
+        """Build an ANSI foreground or background color escape for this terminal."""
+        if not self.color:
+            return ""
+        if self.truecolor:
+            return run.col(rgb, bg)
+        if self.indexed:
+            return f"{E}[{48 if bg else 38};5;{idx}m"
+        return f"{E}[{basic}m"
 
-reset = E + "[0m"
-sand = ink("e8b78a", 180, 33)
-sage = ink("a9d0b3", 151, 32)
-rose = ink("f09497", 210, 31)
-soft = ink("b6bec9", 250, 37)
-
-
-def status_color(state):
-    if state in ("failed", "fatal", "offline"):
-        return rose
-    if state in ("running", "succeeded"):
-        return mint
-    return sand if state in ("starting", "cancelled", "switch_pending") else dim
-
-
-def dot_color(state, seconds):
-    if state != "running" or not color:
-        return status_color(state)
-    # One gentle pulse every 1.8 s. Keep the dimmest green visible.
-    t = 0.5 + 0.5 * math.cos(math.tau * seconds / 1.8)
-    rgb = bytes(
-        round(a + (b - a) * t) for a, b in zip((17, 80, 50), (112, 255, 164))
-    ).hex()
-    palette = (22, 28, 35, 41, 42, 48, 84, 120)
-    return ink(rgb, palette[round(t * (len(palette) - 1))], 32)
-
-
-def spectrum(text, shift=-2, brightness=1):
-    ends = (
-        (175, 113, 255),
-        (114, 155, 255),
-        (65, 143, 242),
-        (142, 157, 255),
-        (151, 94, 245),
-    )
-    chunks = []
-    last = None
-    for i, c in enumerate(text):
-        f = i / max(1, len(text) - 1)
-        z = f * 3.999
-        j = int(z)
-        glow = max(0, 1 - abs(f - shift) * 8)
-        rgb = [
-            min(255, round(brightness * (a + (b - a) * (z - j)) + glow * 35))
-            for a, b in zip(ends[j], ends[j + 1])
-        ]
-        tone = ink(
-            bytes(rgb).hex(),
-            16 + sum(round(v / 51) * m for v, m in zip(rgb, (36, 6, 1))),
-            [35, 34, 36, 35][j],
+    def status_color(self, state: str) -> str:
+        """Return the foreground color for a run or tool-call status label."""
+        if state in ("failed", "fatal", "offline"):
+            return self.rose
+        if state in ("running", "succeeded"):
+            return self.mint
+        return (
+            self.sand
+            if state in ("starting", "cancelled", "switch_pending")
+            else self.dim
         )
-        if tone != last:
-            chunks.append(tone)
-            last = tone
-        chunks.append(c)
-    return "".join(chunks)
 
+    def dot_color(self, state: str, seconds: float) -> str:
+        """Return a gently pulsing green color for an active tool call."""
+        if state != "running" or not self.color:
+            return self.status_color(state)
+        phase = 0.5 + 0.5 * math.cos(math.tau * seconds / 1.8)
+        rgb = bytes(
+            round(a + (b - a) * phase) for a, b in zip((17, 80, 50), (112, 255, 164))
+        ).hex()
+        palette = (22, 28, 35, 41, 42, 48, 84, 120)
+        return self.ink(rgb, palette[round(phase * (len(palette) - 1))], 32)
 
-@lru_cache(maxsize=2)
-def animation(name):
-    return base64.b64encode(
-        Path(__file__).with_name(name + ".gif").read_bytes()
-    ).decode()
-
-
-def splash(w, h, phase):
-    out = [bg, run.pos(1, 1)]
-    if mode in ("iterm", "kitty"):
-        ih = min(17, h - 4, int((w - 4) / cell_ratio()))
-        iw = round(ih * cell_ratio())
-        if mode == "kitty":
-            frames = kitty_view.frames("opening")
-            # Skip the still hold between the last stroke and the fade.
-            index = round(phase * 91)
-            frame = frames[min(len(frames) - 1, index if index < 80 else index + 16)]
-            return kitty_view.logo.render(
-                frame, (w - iw) // 2 + 1, (h - ih) // 2 + 1, iw, ih
-            )
-        out.append(
-            run.image(
-                (h - ih) // 2 + 1,
-                (w - iw) // 2 + 1,
-                iw,
-                ih,
-                animation("opening"),
-                preserve=False,
-            )
+    def spectrum(
+        self,
+        text: str,
+        shift: float = -2.0,
+        brightness: float = 1.0,
+    ) -> str:
+        """Apply a violet-to-blue gradient sweep across ``text``."""
+        if not self.color:
+            return text
+        ends = (
+            (175, 113, 255),
+            (114, 155, 255),
+            (65, 143, 242),
+            (142, 157, 255),
+            (151, 94, 245),
         )
-    else:
-        art = ["  ╭╮  ", "╭─╯╰─╮", "╰╮∞ ╭╯", " ╰──╯ "]
-        y = (h - len(art)) // 2 + 1
-        for j, line in enumerate(art):
-            out.extend(
-                [
-                    run.pos(y + j, (w - len(line)) // 2 + 1),
-                    spectrum(line, phase * 1.4 - 0.2 - j * 0.018),
-                ]
+        chunks: list[str] = []
+        last: str | None = None
+        for i, ch in enumerate(text):
+            frac = i / max(1, len(text) - 1)
+            scaled = frac * 3.999
+            idx = int(scaled)
+            glow = max(0.0, 1.0 - abs(frac - shift) * 8.0)
+            rgb = [
+                min(
+                    255,
+                    round(brightness * (a + (b - a) * (scaled - idx)) + glow * 35.0),
+                )
+                for a, b in zip(ends[idx], ends[idx + 1], strict=True)
+            ]
+            tone = self.ink(
+                bytes(rgb).hex(),
+                16
+                + sum(round(v / 51) * m for v, m in zip(rgb, (36, 6, 1), strict=True)),
+                (35, 34, 36, 35)[idx],
             )
-    return "".join(out) + reset
+            if tone != last:
+                chunks.append(tone)
+                last = tone
+            chunks.append(ch)
+        return "".join(chunks)
+
+    @classmethod
+    def detect(
+        cls,
+        *,
+        env: Mapping[str, str] | None = None,
+        mode: str | None = None,
+        color: bool | None = None,
+    ) -> TerminalTheme:
+        """Detect terminal color and image capabilities from environment variables."""
+        environ = os.environ if env is None else env
+        term = environ.get("TERM", "")
+        use_color = ("NO_COLOR" not in environ) if color is None else color
+        native_iterm = (
+            environ.get("TERM_PROGRAM") == "iTerm.app"
+            and not any(environ.get(s) for s in ("TMUX", "STY", "SSH_CONNECTION"))
+            and not term.startswith(("screen", "tmux"))
+        )
+        truecolor = native_iterm or environ.get("COLORTERM", "") in (
+            "truecolor",
+            "24bit",
+        )
+        indexed = "256" in term
+        resolved_mode = environ.get("RPENT_IMAGES", "auto") if mode is None else mode
+        if (
+            resolved_mode == "auto"
+            and term == "xterm-kitty"
+            and not (environ.get("TMUX") or environ.get("STY"))
+        ):
+            resolved_mode = "kitty"
+        if resolved_mode == "auto":
+            resolved_mode = (
+                "iterm"
+                if native_iterm
+                else ("blocks" if use_color and (truecolor or indexed) else "ascii")
+            )
+        if resolved_mode == "blocks" and not (use_color and (truecolor or indexed)):
+            resolved_mode = "ascii"
+
+        def _ink(rgb: str, idx: int, basic: int, is_bg: bool = False) -> str:
+            if not use_color:
+                return ""
+            if truecolor:
+                return run.col(rgb, is_bg)
+            if indexed:
+                return f"{E}[{48 if is_bg else 38};5;{idx}m"
+            return f"{E}[{basic}m"
+
+        return cls(
+            mode=resolved_mode,
+            color=use_color,
+            truecolor=truecolor,
+            indexed=indexed,
+            bg=_ink("0b0b0b", 232, 40, True),
+            card=_ink("161616", 234, 40, True),
+            composer=_ink("1e1e1e", 235, 40, True),
+            focus=_ink("213044", 24, 44, True),
+            fg=_ink("e4e4e4", 254, 37),
+            dim=_ink("999999", 246, 37),
+            rule=_ink("343434", 237, 37),
+            blue=_ink("80bdff", 75, 36),
+            purple=_ink("b4a1ff", 147, 35),
+            mint=_ink("69ddbb", 79, 32),
+            accent=_ink("263c57", 24, 44, True),
+            chip=_ink("24252a", 235, 40, True),
+            active=_ink("193931", 23, 40, True),
+            reset=E + "[0m",
+            sand=_ink("e8b78a", 180, 33),
+            sage=_ink("a9d0b3", 151, 32),
+            rose=_ink("f09497", 210, 31),
+            soft=_ink("b6bec9", 250, 37),
+        )
 
 
-def python_styles(text):
-    """Color original source by token before wrapping, without executing it."""
+def parse_terminal_keys(pending: str, chunk: str) -> tuple[list[str], str]:
+    """Tokenize terminal input into complete keys plus any trailing partial sequence.
+
+    Handles both CSI (``ESC [ ...``) and SS3 (``ESC O ...``) escape sequences so
+    application-mode keys such as Home/End/F1 never split into bare ``ESC``.
+    """
+    data = pending + chunk
+    new_pending = ""
+    partial = _PARTIAL_ESCAPE_RE.search(data)
+    if partial:
+        new_pending = data[partial.start() :]
+        data = data[: partial.start()]
+    tokens = _KEY_TOKEN_RE.findall(data)
+    return tokens, new_pending
+
+
+def splash(w: int, h: int, phase: float, theme: TerminalTheme) -> str:
+    """Render the procedural Unicode/ANSI opening splash centered in ``(w, h)``."""
+    out = [theme.bg, run.pos(1, 1)]
+    y = (h - len(_SPLASH_ART)) // 2 + 1
+    for j, line in enumerate(_SPLASH_ART):
+        out.extend(
+            [
+                run.pos(y + j, (w - len(line)) // 2 + 1),
+                theme.spectrum(line, phase * 1.4 - 0.2 - j * 0.018),
+            ]
+        )
+    return "".join(out) + theme.reset
+
+
+def python_styles(text: str, theme: TerminalTheme) -> Iterator[tuple[str, list[str]]]:
+    """Color Python source by token before wrapping, without executing it."""
     lines = text.splitlines()
-    colors = [[fg] * len(line) for line in lines]
+    colors = [[theme.fg] * len(line) for line in lines]
     try:
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
             row, start = tok.start
             last, stop = tok.end
             if not 1 <= row <= len(lines):
                 continue
-            tone = None
+            tone: str | None = None
             if tok.type == tokenize.NAME:
                 if keyword.iskeyword(tok.string):
-                    tone = purple
+                    tone = theme.purple
                 elif tok.line[stop:].lstrip().startswith("("):
-                    tone = blue
+                    tone = theme.blue
             elif tok.type == tokenize.STRING:
-                tone = soft if tok.line[stop:].lstrip().startswith((":", "]")) else sage
+                tone = (
+                    theme.soft
+                    if tok.line[stop:].lstrip().startswith((":", "]"))
+                    else theme.sage
+                )
             elif tok.type == tokenize.NUMBER:
-                tone = sand
+                tone = theme.sand
             elif tok.type == tokenize.COMMENT:
-                tone = dim
+                tone = theme.dim
             elif tok.type == tokenize.OP:
-                tone = soft
+                tone = theme.soft
             if tone is not None:
                 for i in range(row - 1, min(last, len(lines))):
                     left = start if i == row - 1 else 0
@@ -225,12 +305,24 @@ def python_styles(text):
     yield from zip(lines, colors, strict=True)
 
 
-def styled_rows(kind, text, w):
+def styled_rows(
+    kind: str,
+    text: str,
+    w: int,
+    theme: TerminalTheme,
+) -> Iterator[tuple[str, str]]:
+    """Wrap and syntax-highlight one logical transcript or inspector row."""
     padding = "  " if kind in ("python", "receipt") else ""
     if kind == "python":
-        source = python_styles(text)
+        source: Iterator[tuple[str, list[str]]] | list[tuple[str, list[str]]] = (
+            python_styles(text, theme)
+        )
     else:
-        main = {"receipt": dim, "cell": purple, "status": soft}.get(kind, fg)
+        main = {
+            "receipt": theme.dim,
+            "cell": theme.purple,
+            "status": theme.soft,
+        }.get(kind, theme.fg)
         source = [(line, [main] * len(line)) for line in text.splitlines() or [""]]
     for line, colors in source:
         if kind in ("receipt", "status", "help"):
@@ -239,53 +331,42 @@ def styled_rows(kind, text, w):
                 line,
             ):
                 token = match.group()
-                tone = sand
+                tone = theme.sand
                 if token in ("True", "success", "↳", "finish"):
-                    tone = mint
+                    tone = theme.mint
                 elif token in ("error", "failed"):
-                    tone = rose
+                    tone = theme.rose
                 elif token == "False":
-                    tone = soft
+                    tone = theme.soft
                 elif token.startswith("/"):
-                    tone = blue
+                    tone = theme.blue
                 colors[match.start() : match.end()] = [tone] * len(token)
         elif kind in ("calls", "observer"):
-            for m in re.finditer(
+            for match in re.finditer(
                 r'"(?:tool|tool_name|status|event|anomaly|summary)"|\b(?:true|false|null)\b',
                 line,
             ):
-                tone = blue if m.group().startswith('"') else purple
-                colors[m.start() : m.end()] = [tone] * len(m.group())
+                tone = theme.blue if match.group().startswith('"') else theme.purple
+                colors[match.start() : match.end()] = [tone] * len(match.group())
         offset = 0
         for part in run.wrap(line, w - len(padding)) if line else [""]:
             tones = colors[offset : offset + len(part)]
             offset += len(part)
-            if not color:
+            if not theme.color:
                 yield "", padding + part
                 continue
             chunks = [padding]
-            prior = None
+            prior: str | None = None
             for ch, tone in zip(part, tones, strict=True):
                 if prior != tone:
                     chunks.append(tone)
                     prior = tone
                 chunks.append(ch)
-            yield fg, "".join(chunks)
+            yield theme.fg, "".join(chunks)
 
 
-@lru_cache(maxsize=64)
-def loading_mark(index, brightness):
-    """Sweep the existing five stroke tips over a steady logo, without pulsing."""
-    frames = kitty_view.frames("running")
-    base = cv2.addWeighted(
-        frames[0], 1 - brightness, frames[len(frames) // 2], brightness, 0
-    )
-    # Only the moving specular highlights exceed the completed stroke colors.
-    return cv2.add(base, cv2.subtract(frames[index], frames[len(frames) // 2]))
-
-
-def logo_readiness(session):
-    """Count task-local services only while a task owns them."""
+def logo_readiness(session: api.Client) -> tuple[float, bool]:
+    """Return ``(ready_fraction, is_loading)`` for active runtime services."""
     state = session.state
     runtime = state["runtime"]
     phase = state["session_state"]
@@ -312,55 +393,69 @@ def logo_readiness(session):
 
 
 class Dashboard(Controls):
-    """Render changed areas while keeping static images in place."""
+    """Full-screen terminal Dashboard renderer with mouse and keyboard controls."""
 
     supports_video = True
 
-    def __init__(self, session):
+    def __init__(
+        self,
+        session: api.Client,
+        *,
+        theme: TerminalTheme | None = None,
+    ) -> None:
         super().__init__(session)
+        self.theme = TerminalTheme.detect() if theme is None else theme
+        self.camera_pane = kitty_view.KittyPane(101)
         self.layout = Layout()
-        self.cached_frame = None
+        self.clip_pool = ThreadPoolExecutor(max_workers=1)
+        self.cached_frame: tuple[Any, Any] | None = None
         # Never replay historical actions on attachment.
         self.action_cursor = len(session.timeline)
-        self.loading_since = None
-        self.action_generation = session.state["task_generation"]
-        self.action_job = None
-        self.clip = None
-        self.clip_step = None
+        self.loading_since: float | None = None
+        self.action_generation: int = session.state["task_generation"]
+        self.action_job: Future[api.Movie] | None = None
+        self.clip: api.Movie | None = None
+        self.clip_step: int | None = None
+        self.call_rows: dict[int, str] = {}
+        self.caret_x = 5
+        self.caret_dirty = False
 
-    def live(self):
+    def live(self) -> None:
+        """Stop manual and automatic video playback and return to live camera view."""
         super().live()
         self.action_cursor = len(self.session.timeline)
         if self.action_job is not None:
-
-            def discard(job):
-                if not job.cancelled() and job.exception() is None:
-                    job.result().close()
-
-            self.action_job.add_done_callback(discard)
-            self.action_job.cancel()
+            pending_clip = self.action_job
             self.action_job = None
+            pending_clip.add_done_callback(_discard_movie_future)
+            pending_clip.cancel()
         if self.clip is not None:
             self.clip.close()
             self.clip = None
             self.imagekey = None
         self.clip_step = None
 
-    def follow_actions(self, visible):
-        """Play new Agentview clips in timeline order, without blocking input."""
+    def close(self) -> None:
+        """Release foreground and background clip executors and active videos."""
+        super().close()
+        self.clip_pool.shutdown(wait=True)
+
+    def follow_actions(self, visible: bool) -> None:
+        """Play new primary-camera action clips in timeline order without blocking."""
         session = self.session
         if self.action_generation != session.state["task_generation"]:
             self.live()
             self.action_generation = session.state["task_generation"]
             self.action_cursor = 0
+        primary_cam = session.primary_camera
         if (
             not visible
-            or self.cam != "agentview"
-            or self.movie
+            or not primary_cam
+            or self.cam != primary_cam
+            or self.manual_video_active
             or session.error
-            or (self.job and self.job_name == "video")
         ):
-            if not self.movie:
+            if not self.manual_video_active:
                 self.live()
             else:
                 self.action_cursor = len(session.timeline)
@@ -375,17 +470,18 @@ class Dashboard(Controls):
                 self.clip = job.result()
                 self.clip.start = time.monotonic()
                 return
-            except (httpx.HTTPError, OSError, ValueError, cv2.error):
+            except Exception:
                 self.clip_step = None
         while self.action_cursor < len(session.timeline):
             item = session.timeline[self.action_cursor]
             self.action_cursor += 1
             if item.get("has_action_video"):
                 self.clip_step = item["step"]
-                self.action_job = self.pool.submit(session.movie, self.clip_step)
+                self.action_job = self.clip_pool.submit(session.movie, self.clip_step)
                 return
 
-    def mouse(self, button, x, y, released=False):
+    def mouse(self, button: int, x: int, y: int, released: bool = False) -> None:
+        """Process SGR mouse press, drag, wheel, and release events."""
         if self.intro is not None:
             self.key(" ")
             return
@@ -421,7 +517,13 @@ class Dashboard(Controls):
                     self.submit(action)
                 return
 
-    def key(self, k):
+    def key(self, k: str) -> None:
+        """Process one decoded terminal key or escape sequence."""
+        k = _SS3_ARROWS.get(k, k)
+        if k.startswith(E + "O"):
+            # Ignore non-arrow SS3 sequences (Home/End/F1-F4) rather than treating
+            # their leading ESC as an interrupt.
+            return
         task_spec = self.task_spec
         if self.intro is not None:
             self.intro = None
@@ -432,7 +534,7 @@ class Dashboard(Controls):
         m = self.matches()
         self.choice %= max(1, len(m))
         if k == E:
-            manual = self.movie is not None
+            manual = self.manual_video_active
             if manual or self.clip or self.action_job:
                 self.live()
             if (
@@ -452,12 +554,12 @@ class Dashboard(Controls):
         elif k in ("\x03", "\x04"):
             self.done = True
         elif k in (E + "[A", E + "[B"):
-            d = 1 if k[-1] == "B" else -1
+            delta = 1 if k[-1] == "B" else -1
             if m:
-                self.choice = (self.choice + d) % len(m)
+                self.choice = (self.choice + delta) % len(m)
             else:
                 self.offset = max(
-                    0, self.offset + (d if self.view != "trace" else -d) * 3
+                    0, self.offset + (delta if self.view != "trace" else -delta) * 3
                 )
         elif k in (E + "[C", E + "[D"):
             self.cursor = max(
@@ -487,16 +589,17 @@ class Dashboard(Controls):
         elif k == "\x15":
             self.buf = ""
             self.cursor = self.choice = 0
-        elif k.isprintable() and len(self.buf) < 2000:
+        elif len(k) == 1 and k.isprintable() and len(self.buf) < 2000:
             self.buf = self.buf[: self.cursor] + k + self.buf[self.cursor :]
             self.cursor += 1
             self.choice = 0
             self.note = ""
 
-    def lines(self, w):
+    def lines(self, w: int) -> list[tuple[str, str]]:
+        """Render the active left-pane view into styled, wrapped lines."""
         session = self.session
         if self.view == "trace":
-            items = api.trace(session.events)
+            items = list(api.trace(session.events))
         else:
             rows = (
                 [self.draft or "No draft yet."]
@@ -505,7 +608,8 @@ class Dashboard(Controls):
             )
             items = [(self.view, row) for row in rows]
         self.call_rows = {}
-        lines = []
+        rendered: list[tuple[str, str]] = []
+        statuses: Iterator[str] = iter(())
         if self.view == "trace":
             state = session.state["state"]
             pending = (
@@ -518,413 +622,542 @@ class Dashboard(Controls):
             statuses = iter(api.call_states(session.events, pending))
         for kind, text in items:
             if kind == "cell":
-                self.call_rows[len(lines)] = next(statuses)
-            lines.extend(styled_rows(kind, text, w))
-        return lines
+                self.call_rows[len(rendered)] = next(statuses)
+            rendered.extend(styled_rows(kind, text, w, self.theme))
+        return rendered
 
-    def draw(self, W, H):
+    def _txt(
+        self,
+        out: list[str],
+        cols: int,
+        rows: int,
+        y: int,
+        x: int,
+        size: int,
+        text: str = "",
+        tone: str | None = None,
+        base: str | None = None,
+    ) -> None:
+        if size > 0 and 1 <= y <= rows and x <= cols:
+            out.append(
+                run.pos(y, x)
+                + (self.theme.bg if base is None else base)
+                + (self.theme.fg if tone is None else tone)
+                + fit(text, min(cols - x + 1, size))
+            )
+
+    def _button(
+        self,
+        out: list[str],
+        cols: int,
+        rows: int,
+        y: int,
+        x: int,
+        label: str,
+        action: str,
+        selected: bool = False,
+    ) -> int:
+        theme = self.theme
+        name = f"[{label}]" if selected and not theme.color else f" {label} "
+        self._txt(
+            out,
+            cols,
+            rows,
+            y,
+            x,
+            len(name),
+            name,
+            theme.blue if selected else theme.fg,
+            theme.accent if selected else theme.chip,
+        )
+        self.hits.append((y, x, x + len(name) - 1, action))
+        return x + len(name) + 1
+
+    def _draw_header(self, out: list[str], cols: int, rows: int) -> None:
         session = self.session
-        W -= 1
-        if self.intro is not None:
-            phase = (time.monotonic() - self.intro) / 2.25
-            if phase < 1 and H >= 13 and W >= 33:
-                wipe = ""
-                if self.splash_size != (W, H):
-                    self.splash_size = (W, H)
-                    wipe = (
-                        E
-                        + "[2J"
-                        + "".join(run.pos(y, 1) + bg + " " * W for y in range(1, H + 1))
-                    )
-                if mode == "iterm" and not wipe:
-                    return ""
-                return wipe + splash(W, H, phase)
-            self.last = None
-            self.intro = None
-            self.started = time.monotonic()
+        theme = self.theme
+        self.hits.extend([(1, 2, 6, "/logo"), (2, 2, 6, "/logo")])
+        title = " · ".join(c["label"] for c in self.components(False)) or "RPent"
+        self._txt(out, cols, rows, 1, 8, cols - 8, title, theme.fg)
+        if cols > 59:
+            self._txt(
+                out,
+                cols,
+                rows,
+                1,
+                22,
+                cols - 44,
+                str(session.config.get("planner") or ""),
+                theme.dim,
+            )
+        tag = "Interactive" if session.interactive else "Live · read only"
+        if cols > 48:
+            self._txt(
+                out,
+                cols,
+                rows,
+                1,
+                cols - 22,
+                21,
+                tag,
+                theme.mint if session.interactive else theme.dim,
+            )
+        else:
+            self._txt(
+                out,
+                cols,
+                rows,
+                1,
+                cols - 11,
+                10,
+                "Control" if session.interactive else "Read only",
+                theme.dim,
+            )
 
-        self.tick()
+    def _draw_agent_pane(
+        self,
+        out: list[str],
+        cols: int,
+        rows: int,
+        w: int,
+        lastrow: int,
+        side: bool,
+    ) -> None:
+        session = self.session
+        theme = self.theme
         commands = self.commands
         task_spec = self.task_spec
-        k = session.rev
-        if self.cam not in session.cameras:
-            self.cam = next(iter(session.cameras), "")
-        if W < 75 or H < 19 or mode == "off":
-            self.layout.bounds = self.layout.drag = self.layout.click = None
-        if W < 37 or H < 12:
-            self.last = None
-            self.hits = []
-            return (
-                E
-                + "[2J"
-                + run.pos(1, 1)
-                + fg
-                + fit("RPent", W)
-                + run.pos(2, 1)
-                + fit("Expand window    Ctrl+C exit", W)
-            )
-        out = []
-
-        def txt(y, x, size, text="", tone=fg, base=bg):
-            if size > 0 and 1 <= y <= H:
-                out.append(
-                    run.pos(y, x) + base + tone + fit(text, min(W - x + 1, size))
-                )
-
-        def button(y, x, label, action, selected=False):
-            name = f" {label} "
-            if selected and not color:
-                name = f"[{label}]"
-            txt(
-                y,
-                x,
-                len(name),
-                name,
-                blue if selected else fg,
-                accent if selected else chip,
-            )
-            self.hits.append((y, x, x + len(name) - 1, action))
-            return x + len(name) + 1
-
-        side = W >= 75 and H >= 19 and mode != "off"
-        self.follow_actions(side)
-        lastrow = H - 6
-        aspect = cell_ratio() * (16 / 9 if self.movie else 1)
-        w, h = self.layout.panes(W, lastrow, aspect) if side else (W, 0)
-        right = W - w - 3
-        x = w + 3
-        iw = min(right, round(h * aspect))
-        ix = x + (right - iw) // 2
-        key = (
-            W,
-            H,
-            k,
-            self.view,
-            self.offset,
-            self.cam,
-            self.buf,
-            self.cursor,
-            self.note,
-            self.choice,
-            self.draft,
-            self.clip_step,
-            (w, h),
-            bool(self.layout.drag),
-        )
-        repaint = self.last != key
-        if repaint:
-            full = (
-                self.last is None or self.last[:2] != (W, H) or self.last[5] != self.cam
-            )
-            moved = not full and self.last[-2] != (w, h)
-            self.last = key
-            self.hits = []
-            if full:
-                self.imagekey = None
-                out.append(E + "[2J")
-                for y in range(1, H + 1):
-                    txt(y, 1, W)
-            elif moved:
-                self.imagekey = None
-                for y in range(3, lastrow + 1):
-                    txt(y, 1, W)
-            self.hits.extend([(1, 2, 6, "/logo"), (2, 2, 6, "/logo")])
-            if full:
-                self.badge_frame = None
-            title = " · ".join(c["label"] for c in self.components(False)) or "RPent"
-            txt(1, 8, W - 8, title, fg)
-            if W > 59:
-                txt(1, 22, W - 44, str(session.config.get("planner") or ""), dim)
-
-            tag = "Interactive" if session.interactive else "Live · read only"
-            if W > 48:
-                txt(1, W - 22, 21, tag, mint if session.interactive else dim)
-            else:
-                txt(
-                    1,
-                    W - 11,
-                    10,
-                    "Control" if session.interactive else "Read only",
-                    dim,
-                )
-            for y in range(3, lastrow + 1):
-                txt(y, 1, w)
-                if side:
-                    txt(
-                        y,
-                        w + 1,
-                        1,
-                        "│",
-                        blue
-                        if self.layout.drag and self.layout.drag[0] == "width"
-                        else rule,
-                    )
-            bx = 3
-            for name, label in (
-                ("trace", "Agent"),
-                ("calls", "Calls"),
-                ("observer", "Observer"),
-                ("status", "Status"),
-            ):
-                if bx + len(label) + 2 < w:
-                    bx = button(3, bx, label, "/" + name, self.view == name)
-            status_x = w - 19 if w >= bx + 20 else None
-            if status_x is not None:
-                status = "offline" if session.error else session.state["state"]
-                txt(3, status_x + 2, 16, status, status_color(status))
-            if self.view not in ("trace", "calls", "observer", "status") and bx + len(
-                self.view
-            ) + 3 < (status_x or w):
-                button(3, bx, "/" + self.view, "/" + self.view, True)
-            top = 5
-            if self.view == "trace":
-                for s in run.wrap(self.task_text(), w - 6):
-                    if top >= lastrow - 2:
-                        break
-                    txt(top, 2, w - 2, "  " + s, fg, card)
-                    txt(top, 2, 1, "│", blue, card)
-                    top += 1
-                top += 1
-            m = self.matches()
-            menuheight = min(len(m), 6, max(1, lastrow - 4))
-            capacity = max(0, lastrow - top + 1 - menuheight)
-            self.pulsing_rows = []
-            if capacity:
-                lines = self.lines(w - 5)
-                self.offset = min(self.offset, max(0, len(lines) - capacity))
-                i = (
-                    max(0, len(lines) - capacity - self.offset)
-                    if self.view == "trace"
-                    else self.offset
-                )
-                for j, (tone, s) in enumerate(lines[i : i + capacity]):
-                    # styled_rows strips control characters before adding our ANSI codes.
-                    out.append(run.pos(top + j, 3) + bg + tone + s + reset)
-                    result = self.call_rows.get(i + j)
-                    if result == "running":
-                        self.pulsing_rows.append(top + j)
-                    elif result:
-                        txt(top + j, 3, 1, "●", status_color(result))
-            if m:
-                base = min(max(0, self.choice - menuheight + 2), len(m) - menuheight)
-                for j, name in enumerate(m[base : base + menuheight]):
-                    self.hits.append(
-                        (lastrow - menuheight + 1 + j, 2, w - 1, "@pick:/" + name)
-                    )
-                    sel = j + base == self.choice
-                    txt(
-                        lastrow - menuheight + 1 + j,
-                        2,
-                        w - 2,
-                        (" › " if sel else "   ")
-                        + ("/" + name).ljust(19)
-                        + "  "
-                        + (
-                            commands.get(name, "Dashboard")
-                            .removeprefix(task_spec["command"])
-                            .strip()
-                            or "Dashboard"
-                        ),
-                        blue if sel else dim,
-                        focus if sel else card,
-                    )
+        for y in range(3, lastrow + 1):
+            self._txt(out, cols, rows, y, 1, w)
             if side:
-                title = "Video" if self.movie else "Camera"
-                if self.clip_step is not None:
-                    title = f"Clip {self.clip_step:02d}"
-                txt(3, x, right, title, fg)
-                bx = x + 9 if right >= 37 else x
-                for cam in session.cameras:
-                    label = cam.title()
-                    if bx + len(label) + 2 > W:
-                        break
-                    bx = button(3, bx, label, "/camera " + cam, self.cam == cam)
-                start = 5 + h
-                for y in range(start, lastrow + 1):
-                    txt(y, x, right)
-                txt(
-                    start,
-                    x,
-                    right,
-                    "─" * right,
-                    blue
-                    if self.layout.drag and self.layout.drag[0] == "height"
-                    else rule,
+                self._txt(
+                    out,
+                    cols,
+                    rows,
+                    y,
+                    w + 1,
+                    1,
+                    "│",
+                    theme.blue
+                    if self.layout.drag and self.layout.drag[0] == "width"
+                    else theme.rule,
                 )
-                txt(start + 1, x, right, "Action timeline", fg)
-                if session.state["has_video"]:
-                    button(start + 1, W - 10, "Episode", "/video", bool(self.movie))
-                limit = max(0, lastrow - start - 2)
-                for j, c in enumerate(session.timeline[-limit:] if limit else []):
-                    y = start + 3 + j
-                    txt(y, x, 4, f"{c['step']:02d}", dim)
-                    self.hits.append((y, x, x + right - 1, f"/step {c['step']}"))
-                    if c.get("has_action_video"):
-                        button(y, x + 4, "▶", f"/video {c['step']}")
-                        txt(y, x + 8, right - 20, c["action"], fg)
-                    else:
-                        txt(y, x + 4, right - 16, c["action"], fg)
-                    result = c.get("result")
-                    ok = result.get("ok") if isinstance(result, dict) else None
-                    elapsed = c.get("elapsed_s")
-                    icon = "✓" if ok is True else "!" if ok is False else "·"
-                    txt(
-                        y,
-                        x + right - 11,
-                        11,
-                        icon + (f" {elapsed:.2f} s" if elapsed is not None else ""),
-                        mint if ok is True else sand if ok is False else dim,
+        bx = 3
+        for name, label in (
+            ("trace", "Agent"),
+            ("calls", "Calls"),
+            ("observer", "Observer"),
+            ("status", "Status"),
+        ):
+            if bx + len(label) + 2 < w:
+                bx = self._button(
+                    out, cols, rows, 3, bx, label, "/" + name, self.view == name
+                )
+
+        # Render run state plus an explicit native-result badge (`solved` vs `not solved`)
+        # whenever the TaskRun finished cleanly or the environment reported `terminated`.
+        status = "offline" if session.error else session.state["state"]
+        terminated = bool(session.state.get("terminated"))
+        show_result_badge = not session.error and (status == "succeeded" or terminated)
+        badge_text = "solved" if terminated else "not solved"
+        badge_tone = theme.mint if terminated else theme.rose
+        combined_width = len(status) + (len(badge_text) + 3 if show_result_badge else 0)
+        status_x: int | None = None
+        if w >= bx + combined_width + 1:
+            status_x = w - combined_width
+            self._txt(
+                out,
+                cols,
+                rows,
+                3,
+                status_x,
+                len(status),
+                status,
+                theme.status_color(status),
+            )
+            if show_result_badge:
+                sep_x = status_x + len(status)
+                self._txt(out, cols, rows, 3, sep_x, 3, " · ", theme.dim)
+                self._txt(
+                    out,
+                    cols,
+                    rows,
+                    3,
+                    sep_x + 3,
+                    len(badge_text),
+                    badge_text,
+                    badge_tone,
+                )
+        else:
+            compact_text = badge_text if show_result_badge else status
+            compact_tone = (
+                badge_tone if show_result_badge else theme.status_color(status)
+            )
+            if w >= bx + len(compact_text) + 1:
+                status_x = w - len(compact_text)
+                self._txt(
+                    out,
+                    cols,
+                    rows,
+                    3,
+                    status_x,
+                    len(compact_text),
+                    compact_text,
+                    compact_tone,
+                )
+
+        if self.view not in ("trace", "calls", "observer", "status") and bx + len(
+            self.view
+        ) + 3 < (status_x or w):
+            self._button(out, cols, rows, 3, bx, "/" + self.view, "/" + self.view, True)
+
+        top = 5
+        if self.view == "trace":
+            for s in run.wrap(self.task_text(), w - 6):
+                if top >= lastrow - 2:
+                    break
+                self._txt(
+                    out, cols, rows, top, 2, w - 2, "  " + s, theme.fg, theme.card
+                )
+                self._txt(out, cols, rows, top, 2, 1, "│", theme.blue, theme.card)
+                top += 1
+            top += 1
+        matches = self.matches()
+        menuheight = min(len(matches), 6, max(1, lastrow - 4))
+        capacity = max(0, lastrow - top + 1 - menuheight)
+        self.pulsing_rows = []
+        if capacity:
+            lines = self.lines(w - 5)
+            self.offset = min(self.offset, max(0, len(lines) - capacity))
+            start_idx = (
+                max(0, len(lines) - capacity - self.offset)
+                if self.view == "trace"
+                else self.offset
+            )
+            for j, (tone, s) in enumerate(lines[start_idx : start_idx + capacity]):
+                # styled_rows strips control characters before adding our ANSI codes.
+                out.append(run.pos(top + j, 3) + theme.bg + tone + s + theme.reset)
+                result = self.call_rows.get(start_idx + j)
+                if result == "running":
+                    self.pulsing_rows.append(top + j)
+                elif result:
+                    self._txt(
+                        out,
+                        cols,
+                        rows,
+                        top + j,
+                        3,
+                        1,
+                        "●",
+                        theme.status_color(result),
                     )
-            txt(
-                H - 5,
-                2,
-                W - 2,
-                session.error
-                or session.state.get("control_error")
-                or self.note
-                or self.hint,
-                dim,
-            )
-            for row in range(H - 4, H):
-                txt(row, 2, W - 2, "", fg, composer)
-                txt(row, 2, 1, "│", blue, composer)
-            txt(H - 1, 5, 9, "Send" if session.interactive else "Draft", blue, composer)
-            self.hits.append(
-                (H - 1, 4, 12, "@send" if session.interactive else "/draft")
-            )
-            self.hits.append((H - 1, 14, 25, "/planner"))
-            self.hits.append((H - 1, 40, 49, "/am"))
-            am = self.component("action_model")
-            am_text = am.get(
-                "label",
-                "",
-            )
-            txt(
-                H - 1,
-                14,
-                W - 16,
-                fit(
-                    self.model()
-                    if len(self.model()) <= 24
-                    else self.model()[:23] + "…",
-                    min(24, max(1, W - 50)),
-                )
-                + "  "
-                + am_text,
-                dim,
-                composer,
-            )
-            if W > 85:
-                txt(
-                    H - 1,
-                    W - 33,
-                    32,
-                    session.state["session_state"],
-                    dim,
-                    composer,
-                )
-            before = self.buf[: self.cursor]
-            span = W - 21 if W >= 60 else W - 7
-            while sum(map(width, before)) >= span - 1:
-                before = before[1:]
-            self.text_start = self.cursor - len(before)
-            self.hits.append((H - 3, 5, 4 + span, "@edit"))
-            if W >= 60:
-                button(
-                    H - 3,
-                    W - 15,
-                    "Commands /"
-                    if not self.buf
-                    else (
-                        "Select ↵"
-                        if self.buf.startswith("/")
-                        else "Send"
-                        if session.interactive
-                        else "Save draft"
+        if matches:
+            base = min(max(0, self.choice - menuheight + 2), len(matches) - menuheight)
+            for j, name in enumerate(matches[base : base + menuheight]):
+                row_y = lastrow - menuheight + 1 + j
+                self.hits.append((row_y, 2, w - 1, "@pick:/" + name))
+                sel = j + base == self.choice
+                self._txt(
+                    out,
+                    cols,
+                    rows,
+                    row_y,
+                    2,
+                    w - 2,
+                    (" › " if sel else "   ")
+                    + ("/" + name).ljust(19)
+                    + "  "
+                    + (
+                        commands.get(name, "Dashboard")
+                        .removeprefix(task_spec["command"])
+                        .strip()
+                        or "Dashboard"
                     ),
-                    "@commands",
-                    bool(self.buf),
+                    theme.blue if sel else theme.dim,
+                    theme.focus if sel else theme.card,
                 )
-            txt(
-                H - 3,
-                5,
-                span,
-                self.buf[self.text_start :]
-                if self.buf
+
+    def _draw_side_pane(
+        self,
+        out: list[str],
+        cols: int,
+        rows: int,
+        x: int,
+        right: int,
+        h: int,
+        lastrow: int,
+    ) -> None:
+        session = self.session
+        theme = self.theme
+        title = "Video" if self.movie else "Camera"
+        if self.clip_step is not None:
+            title = f"Clip {self.clip_step:02d}"
+        self._txt(out, cols, rows, 3, x, right, title, theme.fg)
+        bx = x + 9 if right >= 37 else x
+        for cam in session.cameras:
+            label = cam.title()
+            if bx + len(label) + 2 > cols:
+                break
+            bx = self._button(
+                out, cols, rows, 3, bx, label, "/camera " + cam, self.cam == cam
+            )
+        start = 5 + h
+        for y in range(start, lastrow + 1):
+            self._txt(out, cols, rows, y, x, right)
+        self._txt(
+            out,
+            cols,
+            rows,
+            start,
+            x,
+            right,
+            "─" * right,
+            theme.blue
+            if self.layout.drag and self.layout.drag[0] == "height"
+            else theme.rule,
+        )
+        self._txt(out, cols, rows, start + 1, x, right, "Action timeline", theme.fg)
+        if session.state["has_video"]:
+            self._button(
+                out,
+                cols,
+                rows,
+                start + 1,
+                cols - 10,
+                "Episode",
+                "/video",
+                bool(self.movie),
+            )
+        limit = max(0, lastrow - start - 2)
+        for j, entry in enumerate(session.timeline[-limit:] if limit else []):
+            y = start + 3 + j
+            self._txt(out, cols, rows, y, x, 4, f"{entry['step']:02d}", theme.dim)
+            self.hits.append((y, x, x + right - 1, f"/step {entry['step']}"))
+            if entry.get("has_action_video"):
+                self._button(out, cols, rows, y, x + 4, "▶", f"/video {entry['step']}")
+                self._txt(
+                    out, cols, rows, y, x + 8, right - 20, entry["action"], theme.fg
+                )
+            else:
+                self._txt(
+                    out, cols, rows, y, x + 4, right - 16, entry["action"], theme.fg
+                )
+            result = entry.get("result")
+            ok = result.get("ok") if isinstance(result, dict) else None
+            elapsed = entry.get("elapsed_s")
+            icon = "✓" if ok is True else "!" if ok is False else "·"
+            self._txt(
+                out,
+                cols,
+                rows,
+                y,
+                x + right - 11,
+                11,
+                icon + (f" {elapsed:.2f} s" if elapsed is not None else ""),
+                theme.mint if ok is True else theme.sand if ok is False else theme.dim,
+            )
+
+    def _draw_composer(self, out: list[str], cols: int, rows: int) -> None:
+        session = self.session
+        theme = self.theme
+        task_spec = self.task_spec
+        self._txt(
+            out,
+            cols,
+            rows,
+            rows - 5,
+            2,
+            cols - 2,
+            session.error
+            or session.state.get("control_error")
+            or self.note
+            or self.hint,
+            theme.dim,
+        )
+        for row in range(rows - 4, rows):
+            self._txt(out, cols, rows, row, 2, cols - 2, "", theme.fg, theme.composer)
+            self._txt(out, cols, rows, row, 2, 1, "│", theme.blue, theme.composer)
+
+        send_label = "Send" if session.interactive else "Draft"
+        self._txt(
+            out, cols, rows, rows - 1, 5, 9, send_label, theme.blue, theme.composer
+        )
+        self.hits.append(
+            (rows - 1, 4, 12, "@send" if session.interactive else "/draft")
+        )
+
+        # Derive status-bar hitboxes from the actual rendered spans rather than
+        # hardcoded column offsets so clicks stay aligned at every width.
+        status_right = cols - 34 if cols > 85 else cols - 2
+        cursor_x = 14
+        model_raw = self.model()
+        model_budget = min(24, max(0, status_right - cursor_x))
+        if model_budget > 0:
+            model_text = (
+                model_raw
+                if len(model_raw) <= model_budget
+                else model_raw[: max(1, model_budget - 1)] + "…"
+            )
+            model_span = min(model_budget, max(len(model_text), 1))
+            self._txt(
+                out,
+                cols,
+                rows,
+                rows - 1,
+                cursor_x,
+                model_span,
+                model_text,
+                theme.dim,
+                theme.composer,
+            )
+            self.hits.append(
+                (rows - 1, cursor_x, cursor_x + model_span - 1, "/planner")
+            )
+            cursor_x += model_span + 2
+
+        am_text = str(self.component("action_model").get("label", ""))
+        am_budget = max(0, status_right - cursor_x)
+        if am_text and am_budget > 0:
+            am_span = min(am_budget, len(am_text))
+            self._txt(
+                out,
+                cols,
+                rows,
+                rows - 1,
+                cursor_x,
+                am_span,
+                am_text,
+                theme.dim,
+                theme.composer,
+            )
+            self.hits.append((rows - 1, cursor_x, cursor_x + am_span - 1, "/am"))
+
+        if cols > 85:
+            self._txt(
+                out,
+                cols,
+                rows,
+                rows - 1,
+                cols - 33,
+                32,
+                session.state["session_state"],
+                theme.dim,
+                theme.composer,
+            )
+
+        before = self.buf[: self.cursor]
+        span = cols - 21 if cols >= 60 else cols - 7
+        while sum(map(width, before)) >= span - 1:
+            before = before[1:]
+        self.text_start = self.cursor - len(before)
+        self.hits.append((rows - 3, 5, 4 + span, "@edit"))
+        if cols >= 60:
+            self._button(
+                out,
+                cols,
+                rows,
+                rows - 3,
+                cols - 15,
+                "Commands /"
+                if not self.buf
                 else (
-                    "  " + task_spec["usage"]
+                    "Select ↵"
+                    if self.buf.startswith("/")
+                    else "Send"
                     if session.interactive
-                    and session.state["interaction"]["input_mode"] == "command_only"
-                    else "  Message or / for commands"
-                    if session.interactive
-                    else "  Draft a task or type / for commands"
+                    else "Save draft"
                 ),
-                fg if self.buf else dim,
-                composer,
+                "@commands",
+                bool(self.buf),
             )
-            self.caret_x = 5 + sum(map(width, before))
-            self.caret_dirty = True
-            txt(
-                H,
-                2,
-                W - 2,
-                "↑↓ navigate   Tab complete   Esc return   Ctrl+C quit",
-                dim,
+        self._txt(
+            out,
+            cols,
+            rows,
+            rows - 3,
+            5,
+            span,
+            self.buf[self.text_start :]
+            if self.buf
+            else (
+                "  " + task_spec["usage"]
+                if session.interactive
+                and session.state["interaction"]["input_mode"] == "command_only"
+                else "  Message or / for commands"
+                if session.interactive
+                else "  Draft a task or type / for commands"
+            ),
+            theme.fg if self.buf else theme.dim,
+            theme.composer,
+        )
+        self.caret_x = 5 + sum(map(width, before))
+        self.caret_dirty = True
+        self._txt(
+            out,
+            cols,
+            rows,
+            rows,
+            2,
+            cols - 2,
+            "↑↓ navigate   Tab complete   Esc return   Ctrl+C quit",
+            theme.dim,
+        )
+        if cols > 80:
+            self._txt(
+                out, cols, rows, rows, cols - 20, 20, "/help for shortcuts", theme.dim
             )
-            if W > 80:
-                txt(H, W - 20, 20, "/help for shortcuts", dim)
-                self.hits.append((H, W - 20, W, "/help"))
-        # Only visible, outstanding tool calls pulse. Scrolling rebuilds their rows.
-        if self.pulsing_rows:
-            tone = dot_color("running", time.monotonic() - self.started)
-            if repaint or tone != self.dot_tone:
-                for row in self.pulsing_rows:
-                    txt(row, 3, 1, "●", tone)
-                self.dot_tone = tone
-        level, loading = logo_readiness(session)
+            self.hits.append((rows, cols - 20, cols, "/help"))
+
+    def _draw_badge(self, out: list[str], cols: int, rows: int) -> None:
+        theme = self.theme
+        level, loading = logo_readiness(self.session)
         if not loading:
             self.loading_since = None
         elif self.loading_since is None:
             self.loading_since = time.monotonic()
-        if mode in ("kitty", "iterm") and color:
-            frames = kitty_view.frames("running")
-            if loading:
-                # Drive the sweep by elapsed time even when no SSE events arrive.
-                index = int((time.monotonic() - self.loading_since) * 36) % 56
-                brightness = 0.5 + 0.4 * level
-                badge_frame = (index, brightness)
-            else:
-                badge_frame = round(level * (len(frames) // 2))
-        else:
-            badge_frame = int(level == 1)
-        if badge_frame != self.badge_frame:
-            if mode in ("kitty", "iterm") and color:
-                mark = loading_mark(*badge_frame) if loading else frames[badge_frame]
-                if mode == "kitty":
-                    out.append(kitty_view.logo.render(mark, 2, 1, 5, 2))
-                else:
-                    png = cv2.imencode(".png", mark)[1]
-                    data = base64.b64encode(png).decode("ascii")
-                    out.append(run.image(1, 2, 5, 2, data, preserve=False))
-            else:
-                txt(1, 2, 5, "  ∞  ", purple if badge_frame else dim)
-            self.badge_frame = badge_frame
-        # A steady block stays at the insertion point during video updates.
-        if self.caret_dirty:
-            glyph = self.buf[self.cursor : self.cursor + 1] or " "
-            out.append(
-                run.pos(H - 3, self.caret_x)
-                + composer
-                + blue
-                + E
-                + "[7m"
-                + glyph
-                + reset
-            )
-            self.caret_dirty = False
 
-        def render(frame):
-            return picture(frame, ix, 5, iw, h, mode=mode, true=true, bg=bg, fg=fg)
+        if loading:
+            step = int((time.monotonic() - self.loading_since) * 12) % 12
+            badge_frame: Any = ("loading", step, round(level, 2))
+        else:
+            badge_frame = ("steady", int(level >= 1.0))
+
+        if badge_frame == self.badge_frame:
+            return
+        if loading and theme.color:
+            shift = ((badge_frame[1] / 12.0) * 1.4) - 0.2
+            brightness = 0.55 + 0.45 * level
+            styled = theme.spectrum("  ∞  ", shift=shift, brightness=brightness)
+            out.append(run.pos(1, 2) + theme.bg + styled + theme.reset)
+        else:
+            tone = theme.purple if level >= 1.0 else theme.dim
+            self._txt(out, cols, rows, 1, 2, 5, "  ∞  ", tone)
+        self.badge_frame = badge_frame
+
+    def _draw_media(
+        self,
+        out: list[str],
+        side: bool,
+        ix: int,
+        iw: int,
+        h: int,
+    ) -> None:
+        session = self.session
+        theme = self.theme
+
+        def render(frame: Any) -> str:
+            return picture(
+                frame,
+                ix,
+                5,
+                iw,
+                h,
+                mode=theme.mode,
+                true=theme.truecolor,
+                bg=theme.bg,
+                fg=theme.fg,
+                kitty_pane=self.camera_pane,
+            )
 
         if self.movie and not side:
             self.live()
@@ -966,22 +1199,148 @@ class Dashboard(Controls):
                     if frame is not None:
                         self.imagekey = ik
                         out.append(render(frame))
+                except ImportError:
+                    self.imagekey = ik
+                    self.note = (
+                        "Install tool-tui (`./rpent-install.sh install tool-tui`) "
+                        "for camera/video rendering"
+                    )
                 except httpx.HTTPError as exc:
                     session.error = str(exc)
                     session.rev += 1
+
+    def draw(self, W: int, H: int) -> str:
+        """Render changed panes for a ``(W, H)`` terminal and return ANSI output."""
+        session = self.session
+        theme = self.theme
+        cols = W - 1
+        rows = H
+        if self.intro is not None:
+            phase = (time.monotonic() - self.intro) / 2.25
+            if phase < 1 and rows >= 13 and cols >= 33:
+                wipe = ""
+                if self.splash_size != (cols, rows):
+                    self.splash_size = (cols, rows)
+                    wipe = (
+                        E
+                        + "[2J"
+                        + "".join(
+                            run.pos(y, 1) + theme.bg + " " * cols
+                            for y in range(1, rows + 1)
+                        )
+                    )
+                return wipe + splash(cols, rows, phase, theme)
+            self.last = None
+            self.intro = None
+            self.started = time.monotonic()
+
+        self.tick()
+        rev = session.rev
+        if self.cam not in session.cameras:
+            self.cam = next(iter(session.cameras), "")
+        if cols < 75 or rows < 19 or theme.mode == "off":
+            self.layout.bounds = self.layout.drag = self.layout.click = None
+        if cols < 37 or rows < 12:
+            self.last = None
+            self.hits = []
+            return (
+                E
+                + "[2J"
+                + run.pos(1, 1)
+                + theme.fg
+                + fit("RPent", cols)
+                + run.pos(2, 1)
+                + fit("Expand window    Ctrl+C exit", cols)
+            )
+
+        out: list[str] = []
+        side = cols >= 75 and rows >= 19 and theme.mode != "off"
+        self.follow_actions(side)
+        lastrow = rows - 6
+        aspect = cell_ratio() * (16 / 9 if self.movie else 1)
+        w, h = self.layout.panes(cols, lastrow, aspect) if side else (cols, 0)
+        right = cols - w - 3
+        x = w + 3
+        iw = min(right, round(h * aspect))
+        ix = x + (right - iw) // 2
+        key = (
+            cols,
+            rows,
+            rev,
+            self.view,
+            self.offset,
+            self.cam,
+            self.buf,
+            self.cursor,
+            self.note,
+            self.choice,
+            self.draft,
+            self.clip_step,
+            (w, h),
+            bool(self.layout.drag),
+        )
+        repaint = self.last != key
+        if repaint:
+            full = (
+                self.last is None
+                or self.last[:2] != (cols, rows)
+                or self.last[5] != self.cam
+            )
+            moved = not full and self.last[-2] != (w, h)
+            self.last = key
+            self.hits = []
+            if full:
+                self.imagekey = None
+                self.badge_frame = None
+                out.append(E + "[2J")
+                for y in range(1, rows + 1):
+                    self._txt(out, cols, rows, y, 1, cols)
+            elif moved:
+                self.imagekey = None
+                for y in range(3, lastrow + 1):
+                    self._txt(out, cols, rows, y, 1, cols)
+            self._draw_header(out, cols, rows)
+            self._draw_agent_pane(out, cols, rows, w, lastrow, side)
+            if side:
+                self._draw_side_pane(out, cols, rows, x, right, h, lastrow)
+            self._draw_composer(out, cols, rows)
+
+        # Only visible, outstanding tool calls pulse. Scrolling rebuilds their rows.
+        if self.pulsing_rows:
+            tone = theme.dot_color("running", time.monotonic() - self.started)
+            if repaint or tone != self.dot_tone:
+                for row in self.pulsing_rows:
+                    self._txt(out, cols, rows, row, 3, 1, "●", tone)
+                self.dot_tone = tone
+
+        self._draw_badge(out, cols, rows)
+
+        # A steady block stays at the insertion point during video updates.
+        if self.caret_dirty:
+            glyph = self.buf[self.cursor : self.cursor + 1] or " "
+            out.append(
+                run.pos(rows - 3, self.caret_x)
+                + theme.composer
+                + theme.blue
+                + E
+                + "[7m"
+                + glyph
+                + theme.reset
+            )
+            self.caret_dirty = False
+
+        self._draw_media(out, side, ix, iw, h)
         if out:
-            out.append(reset + run.pos(H - 3, 5))
+            out.append(theme.reset + run.pos(rows - 3, 5))
         return "".join(out)
 
 
 def display(session: api.Client, *, no_intro: bool = False) -> None:
     """Enter the alternate screen, restoring terminal settings even on failure."""
-    d = Dashboard(session)
-    if color and not no_intro and not os.getenv("RPENT_NO_INTRO"):
-        if mode == "kitty":
-            kitty_view.frames("opening")
-            kitty_view.frames("running")
-        d.intro = time.monotonic()
+    theme = TerminalTheme.detect()
+    dashboard = Dashboard(session, theme=theme)
+    if theme.color and not no_intro and not os.getenv("RPENT_NO_INTRO"):
+        dashboard.intro = time.monotonic()
     old = termios.tcgetattr(0)
     decode = codecs.getincrementaldecoder("utf8")("ignore")
     try:
@@ -991,77 +1350,79 @@ def display(session: api.Client, *, no_intro: bool = False) -> None:
         if mouse:
             sys.stdout.write(E + "[?1002h" + E + "[?1006h")
         pending = ""
-        while not d.done:
-            t = time.monotonic()
-            update = d.draw(*os.get_terminal_size())
+        while not dashboard.done:
+            tick_start = time.monotonic()
+            update = dashboard.draw(*os.get_terminal_size())
             if update:
-                if mode == "kitty" and E + "[2J" in update:
-                    sys.stdout.write(kitty_view.clear())
+                if theme.mode == "kitty" and E + "[2J" in update:
+                    sys.stdout.write(dashboard.camera_pane.clear())
                 sys.stdout.write(update)
                 sys.stdout.flush()
+            frame_budget = (1 / 30 if dashboard.intro is not None else None) or (
+                1 / 60
+                if theme.mode == "kitty"
+                and (
+                    dashboard.movie
+                    or dashboard.clip
+                    or dashboard.loading_since is not None
+                )
+                else 0.033
+                if theme.mode == "kitty"
+                else 0.08
+                if dashboard.loading_since is not None
+                else 0.1
+                if theme.mode == "iterm"
+                else 0.2
+            )
             if select.select(
                 [0],
                 [],
                 [],
-                max(
-                    0.01,
-                    (
-                        (1 / 60 if mode == "kitty" else 0.052)
-                        if d.intro is not None
-                        else (
-                            (
-                                1 / 60
-                                if d.movie or d.clip or d.loading_since is not None
-                                else 0.033
-                            )
-                            if mode == "kitty"
-                            else 0.1
-                            if mode == "iterm"
-                            else 0.2
-                        )
-                    )
-                    - (time.monotonic() - t),
-                ),
+                max(0.01, frame_budget - (time.monotonic() - tick_start)),
             )[0]:
                 raw = os.read(0, 8192)
                 if not raw:
                     break
-                data = pending + decode.decode(raw)
-                pending = ""
-                partial = re.search(r"\x1b\[<?[0-9;]*$", data)
-                if partial:
-                    pending = data[partial.start() :]
-                    data = data[: partial.start()]
-                for key in re.findall(r"\x1b\[<?[0-9;]*[A-Za-z~]|.", data, re.DOTALL):
+                chunk = decode.decode(raw)
+                # Coalesce split escape sequences (e.g. ESC followed immediately
+                # by `[A` or `OH`) without delaying a standalone Esc keypress.
+                if (pending + chunk).endswith(E) and select.select([0], [], [], 0.025)[
+                    0
+                ]:
+                    extra = os.read(0, 1024)
+                    if extra:
+                        chunk += decode.decode(extra)
+                tokens, pending = parse_terminal_keys(pending, chunk)
+                for key in tokens:
                     if key.startswith(E + "[<"):
                         if (
                             mouse
-                            and not d.pasting
+                            and not dashboard.pasting
                             and re.fullmatch(r"\x1b\[<\d{1,4};\d{1,5};\d{1,5}[Mm]", key)
                         ):
-                            d.mouse(
+                            dashboard.mouse(
                                 *map(int, key[3:-1].split(";")),
                                 released=key.endswith("m"),
                             )
                         continue
                     if key == E + "[200~":
-                        d.pasting = True
+                        dashboard.pasting = True
                     elif key == E + "[201~":
-                        d.pasting = False
-                    elif d.pasting and not key.isprintable():
-                        d.key(" ")
+                        dashboard.pasting = False
+                    elif dashboard.pasting and not key.isprintable():
+                        dashboard.key(" ")
                     else:
-                        d.key(key)
+                        dashboard.key(key)
     except KeyboardInterrupt:
         pass
     finally:
         if not os.environ.get("RPENT_NO_MOUSE"):
             sys.stdout.write(E + "[?1006l" + E + "[?1002l")
-        if mode == "kitty":
-            sys.stdout.write(kitty_view.clear())
+        if theme.mode == "kitty":
+            sys.stdout.write(dashboard.camera_pane.clear())
         termios.tcsetattr(0, termios.TCSADRAIN, old)
         sys.stdout.write(
-            reset + E + "[?2004l" + E + "[?7h" + E + "[?25h" + E + "[?1049l"
+            theme.reset + E + "[?2004l" + E + "[?7h" + E + "[?25h" + E + "[?1049l"
         )
         sys.stdout.flush()
-        d.close()
+        dashboard.close()

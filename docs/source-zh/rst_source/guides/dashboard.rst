@@ -1,37 +1,7 @@
 交互使用
 ========
 
-你可以在终端输入指令，也可以通过 Dashboard 在浏览器中提交任务、查看规划器输出、相机画面和动作记录。以下示例使用已完成 :doc:`../get_started/quickstart` 配置的 LIBERO；其他平台先按对应环境页完成安装。
-
-终端 Dashboard
-------------------------
-
-在已配置好的 RPent 环境中，进入仓库根目录安装终端客户端。以下命令使用已安装的 LIBERO 和规划器启动本地会话。
-
-.. code-block:: bash
-
-   python -m pip install -e '.[tui]'
-   rpent tui --robot libero --planner claude_code --model claude-opus-4-8
-
-本地启动时，Dashboard 只监听回环地址，默认允许交互。退出终端界面会结束该会话。如果后端启动时需要单独确认，请按原流程单独启动 Dashboard。
-
-连接已有会话时，请将下方示例地址替换为 Dashboard 启动时打印的地址。连接后默认只读，退出后服务继续运行。需要发送指令时加上 ``--interactive``。
-
-.. code-block:: bash
-
-   rpent tui --connect http://127.0.0.1:8080
-
-输入 ``/`` 查看当前机器人的任务命令和可用回复，按 Tab 补全，按 Enter 提交。用 ``/messages`` 查看消息，输入 ``/withdraw ID`` 撤回排队中的消息。Esc 可清空输入或返回主界面。在主界面输入框为空且规划器忙碌时，按 Esc 会请求中断。
-
-* 用 ``/status`` 查看组件状态和用量，``/check`` 检查模型连通性，``/model NAME`` 为下个任务指定模型。
-* 点击动作或输入 ``/step N`` 查看详情。有录像时，``/video N`` 播放该动作，``/video`` 播放整段任务。用 ``/camera`` 切换相机。
-* 用 ``/primitives`` 查看动作参数。允许手动控制时，``/primitive NAME JSON`` 会立即执行动作，参数须为 JSON 对象。连接真机时，该命令可能驱动机械臂。
-
-拖动竖线调整左右分栏宽度，拖动横线调整相机画面和动作时间线的高度。终端会在本机记住布局，双击任意分割线即可恢复默认布局。
-
-选中 Agentview 后，如果有录像，终端会在动作结束后自动回放，再显示最新相机画面。录像编号对应动作编号。输入 ``/live`` 可跳过回放。自动回放期间，如果规划器正在执行任务且主界面输入框为空，按 Esc 仍会请求中断任务。手动选择录像播放时，按 Esc 只退出回放。
-
-全屏界面需要支持 UTF-8 的 POSIX 终端。Kitty 和 iTerm2 支持内嵌图像，其他终端用字符显示画面。加上 ``--plain`` 使用逐行输入，或用 ``--status`` 获取已有会话的单次快照。
+你可以使用 ``--tui`` 在终端里直接交互运行单个任务，也可以在浏览器或终端 Dashboard（``rpent tui``）中提交任务，查看规划器输出、相机画面和动作记录。以下示例使用已完成 :doc:`../get_started/quickstart` 配置的 LIBERO；其他平台先按对应环境页完成安装。
 
 .. _terminal-interaction:
 
@@ -118,3 +88,40 @@ Esc 不改变队列顺序；如果此前已有其他排队消息，会先发送�
 任务结束后，可回看动作时间线和视频；任务成功标准见对应环境页。保存路径会显示在运行输出中，规划器对话保存在该目录的 ``transcript_*.json`` 中。关闭网页不会停止后端服务；在启动终端按 Ctrl+C 结束会话。
 
 默认只监听 ``127.0.0.1``。远程访问建议使用 :doc:`advanced_deployment` 中的 SSH 端口转发。
+
+.. _terminal-dashboard:
+
+终端 Dashboard
+--------------
+
+在已安装机器人或规划器的 RPent 环境中，运行 ``rpent tui`` 即可在终端里控制 Dashboard Session。纯文本模式（``--plain``、``--status`` 或 ``RPENT_IMAGES=off``）无需额外依赖；如需在独立环境中显示相机画面和录像，运行 ``./rpent-install.sh install tool-tui`` 安装图像依赖。
+
+使用常规 Dashboard 参数启动本地回环会话：
+
+.. code-block:: bash
+
+   rpent tui --robot libero --planner claude_code --model claude-opus-4-8
+
+退出终端界面会停止该本地会话。如果机器人启动时需要人工确认，先按常规流程启动 Dashboard，再连接到该地址。
+
+连接已有会话时，把下方示例地址替换为 Dashboard 启动时打印的 URL。连接后默认只读，退出后服务端继续运行；需要发送指令时加上 ``--interactive``：
+
+.. code-block:: bash
+
+   rpent tui --connect http://127.0.0.1:8080
+
+输入 ``/`` 列出当前机器人的任务命令和可用回复，按 Tab 补全，按 Enter 提交。用 ``/messages`` 查看排队消息，用 ``/withdraw ID`` 撤回排队中的消息。按 Esc 关闭当前视图或清空输入；在主界面输入框为空且规划器忙碌时，按 Esc 请求中断。
+
+* 用 ``/status`` 查看运行状态和用量，用 ``/check`` 检查模型连通性，用 ``/model NAME`` 设置下个任务的模型。
+* 点击动作或输入 ``/step N`` 查看详情；用 ``/video N`` 播放动作录像，用 ``/video`` 播放整段任务录像，用 ``/camera`` 切换相机。
+* 用 ``/primitives`` 查看动作参数定义；允许手动控制时，``/primitive NAME JSON`` 会按传入的 JSON 对象参数立即执行动作。
+
+.. warning::
+
+   在真机上执行 ``/primitive`` 会立即驱动机械臂动作。
+
+拖动竖线可调整左右分栏宽度，拖动横线可调整相机画面和动作时间线的高度。布局保存在本机，双击任意分割线即可恢复默认布局。
+
+选中主相机后，客户端会在每次动作完成并生成录像后自动回放，结束后回到最新相机画面。输入 ``/live`` 可跳过回放。自动回放期间，若规划器忙碌且主界面输入框为空，按 Esc 仍会请求中断；手动播放录像时，按 Esc 只退出回放。
+
+全屏界面需要支持 UTF-8 的 POSIX 终端。Kitty 和 iTerm2 支持内嵌图像，其他终端使用字符块显示画面。加上 ``--plain`` 切换为逐行输入，或用 ``--status`` 获取已有会话的单次快照。

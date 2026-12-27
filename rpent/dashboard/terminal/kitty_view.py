@@ -12,47 +12,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Inline Kitty graphics for the terminal dashboard."""
+"""Inline Kitty graphics helpers for the terminal dashboard."""
+
+from __future__ import annotations
 
 import base64
-from functools import lru_cache
-from pathlib import Path
-
-import cv2
-import numpy as np
-from PIL import Image, ImageSequence
+from typing import Any
 
 
-@lru_cache(maxsize=2)
-def frames(name):
-    with Image.open(Path(__file__).with_name(name + ".gif")) as gif:
-        return [
-            cv2.cvtColor(np.asarray(f.convert("RGB")), cv2.COLOR_RGB2BGR)
-            for f in ImageSequence.Iterator(gif)
-        ]
-
-
-def command(options, data=""):
+def command(options: str, data: str = "") -> str:
+    """Wrap a Kitty graphics APC command sequence."""
     return "\033_G" + options + ";" + data + "\033\\"
 
 
-def clear():
-    return "".join(command(f"a=d,d=I,i={i},q=2") for i in range(101, 105))
+def clear(first_id: int = 101, count: int = 4) -> str:
+    """Return escape sequences clearing Kitty image placements in a slot range."""
+    return "".join(
+        command(f"a=d,d=I,i={image_id},q=2")
+        for image_id in range(first_id, first_id + count)
+    )
 
 
-class Pane:
-    def __init__(self, first):
+class KittyPane:
+    """Double-buffered Kitty graphics placement slot pair."""
+
+    def __init__(self, first: int = 101) -> None:
         self.first = first
         self.slot = 0
 
-    def render(self, frame, x, y, w, h):
-        # Upload into the hidden slot, then swap placements in one short write.
+    def render(self, frame: Any, x: int, y: int, w: int, h: int) -> str:
+        """Upload ``frame`` into the hidden slot and swap placements atomically."""
+        import cv2
+
         old = self.first + self.slot
         self.slot ^= 1
         new = self.first + self.slot
         png = cv2.imencode(".png", frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1]
         payload = base64.b64encode(png).decode("ascii")
-        parts = []
+        parts: list[str] = []
         for start in range(0, len(payload), 4096):
             more = int(start + 4096 < len(payload))
             opts = f"a=t,f=100,i={new}," if not start else ""
@@ -65,6 +62,6 @@ class Pane:
         )
         return "".join(parts)
 
-
-camera = Pane(101)
-logo = Pane(103)
+    def clear(self) -> str:
+        """Clear both Kitty image slots owned by this pane."""
+        return clear(self.first, 2)

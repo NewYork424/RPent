@@ -16,7 +16,13 @@
 
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
 import sys
+from concurrent.futures import Future
+from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -31,7 +37,7 @@ from rpent.session.base import StepRecord
 
 
 @pytest.fixture
-def backend(tmp_path, monkeypatch):
+def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     spec = {
         "task": {
             "command": "/start",
@@ -51,7 +57,7 @@ def backend(tmp_path, monkeypatch):
         yield state, Client("http://testserver", interactive=True)
 
 
-def start(state, session):
+def start(state: DashboardState, session: Client) -> None:
     session.send("/start 1")
     assert state.wait_for_task(timeout=0).request["seed"] == 1
     state.emit(RunStartedEvent())
@@ -59,7 +65,7 @@ def start(state, session):
     session.refresh()
 
 
-def test_read_only(backend):
+def test_read_only(backend) -> None:
     state, session = backend
     session.interactive = False
     ui = Controls(session)
@@ -77,7 +83,7 @@ def test_read_only(backend):
     ui.close()
 
 
-def test_messages_model_and_interrupt(backend):
+def test_messages_model_and_interrupt(backend) -> None:
     state, session = backend
     ui = Controls(session)
     ui.submit("/model next")
@@ -96,7 +102,7 @@ def test_messages_model_and_interrupt(backend):
     ui.close()
 
 
-def test_incremental_trace_and_action(backend):
+def test_incremental_trace_and_action(backend) -> None:
     state, session = backend
     start(state, session)
     state.emit(
@@ -121,7 +127,7 @@ def test_incremental_trace_and_action(backend):
     ui.close()
 
 
-def test_request_change_discards_stale_reply(backend):
+def test_request_change_and_exploration_success_reply(backend) -> None:
     _, session = backend
     ui = Controls(session)
     ui.buf = "/done"
@@ -135,10 +141,18 @@ def test_request_change_discards_stale_reply(backend):
     assert "Ready?" in ui.hint and "done" in ui.commands
     assert "success" not in ui.commands
     assert session.context["request_id"] == "new"
+
+    # Active exploration without a reset prompt allows /success, /failure, /abort.
+    session.state["operator"] = {
+        "active": True,
+        "exploration": True,
+        "pending": None,
+    }
+    assert {"success", "failure", "abort"}.issubset(ui.commands)
     ui.close()
 
 
-def test_manual_action_and_check(backend, monkeypatch):
+def test_manual_action_and_check(backend, monkeypatch: pytest.MonkeyPatch) -> None:
     _, session = backend
     ui = Controls(session)
     calls = []
@@ -164,13 +178,12 @@ def test_manual_action_and_check(backend, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal")
-def test_render_resize_and_keyboard(backend, monkeypatch):
-    pytest.importorskip("cv2")
+def test_render_resize_keyboard_and_native_result_badge(backend) -> None:
     from rpent.dashboard.terminal import view
 
     state, session = backend
-    monkeypatch.setattr(view, "mode", "ascii")
-    ui = view.Dashboard(session)
+    theme = view.TerminalTheme.detect(mode="ascii", color=True)
+    ui = view.Dashboard(session, theme=theme)
     assert "RPent" in ui.draw(120, 40)
     ui.buf = "/start "
     assert ui.matches() == ["start 1", "start 2"]
@@ -189,10 +202,24 @@ def test_render_resize_and_keyboard(backend, monkeypatch):
     assert "Expand" in ui.draw(25, 10)
     ui.key("\033")
     assert state.snapshot()["interaction"]["interrupt_requested"]
+
+    # Clean TaskRun completion without native `terminated` renders explicit `not solved`.
+    state.complete_task(state="succeeded")
+    session.refresh()
+    unsolved_frame = ui.draw(120, 40)
+    assert "succeeded" in unsolved_frame
+    assert "not solved" in unsolved_frame
+
+    # Native `terminated=True` renders `solved`.
+    session.state["terminated"] = True
+    session.rev += 1
+    solved_frame = ui.draw(120, 40)
+    assert "solved" in solved_frame
+    assert "not solved" not in solved_frame
     ui.close()
 
 
-def test_new_task_resets_both_cursors(backend):
+def test_new_task_resets_both_cursors(backend) -> None:
     state, session = backend
     start(state, session)
     state.emit(TranscriptEvent({"type": "text", "text": "old"}))
@@ -208,10 +235,8 @@ def test_new_task_resets_both_cursors(backend):
     assert [x["action"] for x in session.timeline] == ["new"]
 
 
-def test_episode_and_action_video_cleanup(backend, tmp_path):
+def test_episode_and_action_video_cleanup(backend, tmp_path: Path) -> None:
     cv2 = pytest.importorskip("cv2")
-    from pathlib import Path
-
     import numpy as np
 
     state, session = backend
@@ -239,14 +264,16 @@ def test_episode_and_action_video_cleanup(backend, tmp_path):
         assert not path.exists()
 
 
-def test_launch_scopes_shutdown_to_child(monkeypatch):
-    import signal
-    from unittest.mock import Mock
-
-    from rpent.dashboard.terminal import launch
+def test_launch_scopes_shutdown_to_child_and_escalates_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from rpent.cli import terminal
 
     child = Mock()
+    child.pid = 424242
     child.poll.return_value = None
+    child.wait.return_value = 0
 
     def spawn(cmd, **kw):
         assert cmd[-2:] == ["--dashboard-host", "127.0.0.1"]
@@ -255,21 +282,186 @@ def test_launch_scopes_shutdown_to_child(monkeypatch):
         kw["stdout"].flush()
         return child
 
-    monkeypatch.setattr(launch.subprocess, "Popen", spawn)
-    with launch.backend(["--robot", "test"]) as url:
+    monkeypatch.setattr(terminal.subprocess, "Popen", spawn)
+    with terminal.backend(["--robot", "test"]) as url:
         assert url == "http://127.0.0.1:8888"
     child.send_signal.assert_called_once_with(signal.SIGINT)
-    child.wait.assert_called_once()
+    child.wait.assert_called_once_with(timeout=10.0)
+
+    # Hung child escalates SIGINT -> SIGTERM (process group) -> SIGKILL (process group).
+    hung = Mock()
+    hung.pid = 515151
+    hung.poll.return_value = None
+    hung.wait.side_effect = [
+        subprocess.TimeoutExpired(cmd="rpent", timeout=0.1),
+        subprocess.TimeoutExpired(cmd="rpent", timeout=5.0),
+        -9,
+    ]
+    killed_groups: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        terminal.os,
+        "killpg",
+        lambda pid, sig: killed_groups.append((pid, sig)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        terminal.subprocess,
+        "Popen",
+        lambda cmd, **kw: (
+            kw["stdout"].write(b"Dashboard: http://127.0.0.1:9999\n"),
+            kw["stdout"].flush(),
+            hung,
+        )[-1],
+    )
+    with terminal.backend(["--robot", "test"], shutdown_timeout_s=0.1) as url:
+        assert url == "http://127.0.0.1:9999"
+    hung.send_signal.assert_called_once_with(signal.SIGINT)
+    if os.name == "posix":
+        assert killed_groups == [
+            (515151, signal.SIGTERM),
+            (515151, signal.SIGKILL),
+        ]
+
+    # Unexpected post-startup crash prints the tail of dashboard.log.
+    crashed = Mock()
+    crashed.pid = 616161
+    crashed.returncode = 7
+    crashed.poll.return_value = 7
+
+    def spawn_crash(cmd, **kw):
+        kw["stdout"].write(
+            b"Dashboard: http://127.0.0.1:7777\nTraceback: boom in init_runtime\n"
+        )
+        kw["stdout"].flush()
+        return crashed
+
+    monkeypatch.setattr(terminal.subprocess, "Popen", spawn_crash)
+    with pytest.raises(RuntimeError, match="Dashboard exited unexpectedly"):
+        with terminal.backend(["--robot", "test"]):
+            pass
+    assert "boom in init_runtime" in capsys.readouterr().err
 
 
-def test_commands_reject_disconnected_writes(backend):
+def test_commands_reject_disconnected_writes_and_non_json_errors(
+    backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _, session = backend
     session.error = "disconnected"
     with pytest.raises(ValueError, match="disconnected"):
         session.send("/start 1")
 
+    # Non-JSON 5xx body falls back cleanly to status/reason_phrase in write() and
+    # is caught in tick() without crashing.
+    session.error = ""
+    bad_response = httpx.Response(502, text="Bad Gateway HTML")
+    monkeypatch.setattr(session.http, "request", lambda *a, **kw: bad_response)
+    with pytest.raises(ValueError, match="Bad Gateway"):
+        session.write("/api/session/interrupt")
 
-def test_stream_uses_backend_snapshot_without_repolling(backend, monkeypatch):
+    monkeypatch.setattr(
+        session,
+        "refresh",
+        lambda *a, **kw: (_ for _ in ()).throw(ValueError("not json")),
+    )
+    session.changed.set()
+    session.tick()
+    assert "not json" in session.error
+
+
+def test_client_close_stops_dedicated_stream_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    closed_clients: list[object] = []
+    stream_entered = threading.Event()
+    stream_unblocked = threading.Event()
+
+    class _FakeStream:
+        def __enter__(self):
+            stream_entered.set()
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def iter_lines(self):
+            stream_unblocked.wait(timeout=2.0)
+            raise httpx.ReadError("closed")
+            yield ""
+
+    class _FakeHttp:
+        def __init__(self, *, idx: int) -> None:
+            self.idx = idx
+
+        def get(self, path: str, **kw):
+            payload = {
+                "/api/commands": {
+                    "task": {"command": "/start", "usage": "/start", "fields": []},
+                    "runtime_components": [],
+                    "primitives": [],
+                },
+                "/api/session/state": {
+                    "task_generation": 1,
+                    "n_steps": 0,
+                    "n_events": 0,
+                    "state": "idle",
+                    "session_state": "ready",
+                    "error": None,
+                    "frame_available": {},
+                    "has_video": False,
+                    "primitives_available": False,
+                    "runtime": {},
+                    "control_feedback": [],
+                    "operator": {
+                        "active": False,
+                        "exploration": False,
+                        "pending": None,
+                    },
+                    "interaction": {
+                        "planner_activity": "idle",
+                        "input_mode": "command_only",
+                        "interrupt_requested": False,
+                        "messages": [],
+                    },
+                },
+                "/api/session/config": {"planner": "api", "model": "test"},
+            }[path]
+            return httpx.Response(
+                200, json=payload, request=httpx.Request("GET", "http://test" + path)
+            )
+
+        def stream(self, method: str, path: str, **kw):
+            return _FakeStream()
+
+        def close(self) -> None:
+            closed_clients.append(self.idx)
+            if self.idx == 1:
+                stream_unblocked.set()
+
+    created: list[_FakeHttp] = []
+
+    def make_client(**kw):
+        client = _FakeHttp(idx=len(created))
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "Client", make_client)
+    session = Client("http://test", interactive=False)
+    session.listen()
+    assert stream_entered.wait(timeout=2.0)
+    session.close()
+    assert len(created) == 2
+    assert closed_clients == [1, 0]
+    assert session.worker is None
+
+
+def test_stream_uses_backend_snapshot_without_repolling(
+    backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
     state, session = backend
     start(state, session)
     requests = []
@@ -296,7 +488,7 @@ def test_stream_uses_backend_snapshot_without_repolling(backend, monkeypatch):
     assert len(session.timeline) == 1
 
 
-def test_camera_tabs_prefer_high_resolution(backend):
+def test_camera_tabs_prefer_high_resolution(backend) -> None:
     _, session = backend
     frames = {
         "agentview": True,
@@ -318,13 +510,11 @@ def test_camera_tabs_prefer_high_resolution(backend):
     ui.close()
 
 
-def test_logo_tracks_service_readiness_and_stops(backend, monkeypatch):
-    pytest.importorskip("cv2")
+def test_logo_tracks_service_readiness_and_stops(backend) -> None:
     from rpent.dashboard.terminal import view
 
     _, session = backend
-    monkeypatch.setattr(view, "mode", "kitty")
-    monkeypatch.setattr(view, "color", True)
+    theme = view.TerminalTheme.detect(mode="kitty", color=True)
     session.spec["runtime_components"] = [
         {"name": "env", "scope": "unique", "label": "ENV"},
         {"name": "model", "scope": "shared", "label": "Model"},
@@ -336,36 +526,36 @@ def test_logo_tracks_service_readiness_and_stops(backend, monkeypatch):
     assert view.logo_readiness(session) == (1, False)
     session.state["session_state"] = "task_starting"
     assert view.logo_readiness(session) == (0.5, True)
-    ui = view.Dashboard(session)
+    ui = view.Dashboard(session, theme=theme)
     ui.draw(120, 40)
     first = ui.badge_frame
-    ui.loading_since -= 0.6
-    assert "\033_G" in ui.draw(120, 40)
+    assert first[0] == "loading"
+    ui.loading_since -= 0.5
+    ui.draw(120, 40)
     assert ui.badge_frame != first
     session.state["runtime"]["env"]["status"] = "ready"
     session.state["session_state"] = "running"
-    for _ in range(20):
-        ui.draw(120, 40)
-    assert ui.badge_frame == len(view.kitty_view.frames("running")) // 2
-    ui.started -= 1.3
-    assert "\033_G" not in ui.draw(120, 40)
+    ui.draw(120, 40)
+    assert ui.badge_frame == ("steady", 1)
+    assert ui.draw(120, 40) == ""
     session.error = "offline"
     assert view.logo_readiness(session) == (0, False)
     ui.close()
 
 
-def test_follow_actions_in_order_and_return_to_camera(backend, monkeypatch):
+def test_follow_actions_uses_primary_camera_and_separate_clip_pool(
+    backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cv2 = pytest.importorskip("cv2")
-    from unittest.mock import Mock
-
     import numpy as np
 
     from rpent.dashboard.terminal import view
 
     _, session = backend
-    monkeypatch.setattr(view, "mode", "kitty")
+    theme = view.TerminalTheme.detect(mode="kitty", color=True)
     monkeypatch.setattr(session, "tick", lambda: None)
-    session.state["frame_available"] = {"agentview_high": True, "wrist_high": True}
+    # Non-LIBERO camera names: auto-replay follows the primary camera ("cam_head").
+    session.state["frame_available"] = {"cam_head_high": True, "wrist_high": True}
     session.timeline = [{"step": 1, "action": "old", "has_action_video": True}]
     image = np.zeros((32, 32, 3), dtype=np.uint8)
     session.frame = Mock(return_value=image)
@@ -373,7 +563,8 @@ def test_follow_actions_in_order_and_return_to_camera(backend, monkeypatch):
     for clip in clips:
         clip.frame.side_effect = [image, None]
     session.movie = Mock(side_effect=[*clips, cv2.error("bad clip")])
-    ui = view.Dashboard(session)
+    ui = view.Dashboard(session, theme=theme)
+    assert ui.clip_pool is not ui.pool
     ui.draw(120, 40)
     session.movie.assert_not_called()
     session.timeline.extend(
@@ -394,43 +585,18 @@ def test_follow_actions_in_order_and_return_to_camera(backend, monkeypatch):
     ui.draw(120, 40)
     assert session.movie.call_count == 2
     session.frame.assert_called_with("wrist")
-    ui.submit("/camera agentview")
+    ui.submit("/camera cam_head")
     session.timeline.append({"step": 5, "action": "move", "has_action_video": True})
     ui.draw(120, 40)
     ui.action_job.exception(timeout=2)
     ui.draw(120, 40)
     assert ui.clip_step is None
-    session.frame.assert_called_with("agentview")
+    session.frame.assert_called_with("cam_head")
     ui.close()
 
 
-@pytest.mark.parametrize("mirrored", [True, False])
-def test_policy_clips_match_calibrated_agentview(backend, monkeypatch, mirrored):
-    cv2 = pytest.importorskip("cv2")
-    import numpy as np
-
-    _, session = backend
-    frame = np.array([[10, 20], [30, 40]], dtype=np.uint8)
-    session.state["frame_available"] = {"agentview": True}
-    assert not session._mirror_policy_video()
-    session.state["frame_available"]["agentview_policy"] = True
-    images = {
-        "agentview": frame,
-        "agentview_policy": cv2.flip(frame, 1) if mirrored else frame,
-    }
-    monkeypatch.setattr(session, "_frame", images.__getitem__)
-    assert session._mirror_policy_video() == mirrored
-    session.state["task_generation"] += 1
-    images["agentview_policy"] = frame
-    assert not session._mirror_policy_video()
-
-
 @pytest.mark.parametrize("pending", [True, False])
-def test_esc_interrupts_during_automatic_playback(backend, pending):
-    pytest.importorskip("cv2")
-    from concurrent.futures import Future
-    from unittest.mock import Mock
-
+def test_esc_interrupts_during_automatic_playback(backend, pending: bool) -> None:
     from rpent.dashboard.terminal.view import Dashboard
 
     state, session = backend
@@ -447,21 +613,75 @@ def test_esc_interrupts_during_automatic_playback(backend, pending):
     ui.close()
 
 
-def test_send_and_manual_replay_controls(backend):
-    pytest.importorskip("cv2")
-    from unittest.mock import Mock
-
+def test_esc_cancels_inflight_manual_video_without_interrupting(backend) -> None:
+    from rpent.dashboard.terminal.client import Movie
     from rpent.dashboard.terminal.view import Dashboard
 
     state, session = backend
     start(state, session)
     ui = Dashboard(session)
+    in_flight: Future[Movie] = Future()
+    assert in_flight.set_running_or_notify_cancel()
+    ui.job = in_flight
+    ui.job_name = "video"
+
+    ui.key("\x1b")
+
+    assert not state.snapshot()["interaction"]["interrupt_requested"]
+    assert ui.job is None
+    assert ui.movie is None
+
+    # Completing the cancelled download later closes the movie and does not play it.
+    late_movie = Mock(spec=Movie)
+    in_flight.set_result(late_movie)
+    late_movie.close.assert_called_once()
+    ui.tick()
+    assert ui.movie is None
+    ui.close()
+
+
+def test_ss3_and_split_escape_sequences_do_not_trigger_interrupt(backend) -> None:
+    from rpent.dashboard.terminal import view
+
+    state, session = backend
+    start(state, session)
+    ui = view.Dashboard(session)
+
+    # Split SS3 sequence across two reads must not emit bare ESC.
+    tokens, pending = view.parse_terminal_keys("", "\x1bO")
+    assert tokens == []
+    assert pending == "\x1bO"
+    tokens, pending = view.parse_terminal_keys(pending, "H")
+    assert tokens == ["\x1bOH"]
+    assert pending == ""
+    for seq in ("\x1bOH", "\x1bOF", "\x1bOP"):
+        ui.key(seq)
+    assert not state.snapshot()["interaction"]["interrupt_requested"]
+    ui.close()
+
+
+def test_send_and_manual_replay_controls_and_derived_hitboxes(backend) -> None:
+    from rpent.dashboard.terminal import view
+
+    state, session = backend
+    session.spec["runtime_components"] = [
+        {"name": "vla", "role": "action_model", "label": "Pi0.5", "scope": "shared"}
+    ]
+    start(state, session)
+    ui = view.Dashboard(session, theme=view.TerminalTheme.detect(mode="off"))
     ui.movie = Mock()
     ui.key("\x1b")
     assert ui.movie is None
     assert not state.snapshot()["interaction"]["interrupt_requested"]
     ui.buf = "check scene"
     ui.draw(138, 43)
+
+    # Status-bar hitboxes derive dynamically from model and AM label widths.
+    planner_hits = [h for h in ui.hits if h[3] == "/planner"]
+    am_hits = [h for h in ui.hits if h[3] == "/am"]
+    assert planner_hits and am_hits
+    assert am_hits[0][1] == planner_hits[0][2] + 3
+
     ui.mouse(0, 6, 42)
     ui.mouse(0, 6, 42, released=True)
     assert ui.buf == ""
@@ -470,22 +690,49 @@ def test_send_and_manual_replay_controls(backend):
     ui.close()
 
 
-def test_drag_dividers_restore_and_reset(backend, monkeypatch, tmp_path):
-    pytest.importorskip("cv2")
-    from unittest.mock import Mock
+def test_cell_ratio_handles_ioctl_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rpent.dashboard.terminal import media
 
+    monkeypatch.setattr(media.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(
+        media.fcntl, "ioctl", lambda *a, **kw: (_ for _ in ()).throw(OSError("not tty"))
+    )
+    assert media.cell_ratio() == 2.43
+
+
+def test_terminal_view_imports_without_cv2_or_pil() -> None:
+    code = (
+        "import sys; "
+        "import rpent.dashboard.terminal.view; "
+        "import rpent.dashboard.terminal.media; "
+        "import rpent.dashboard.terminal.kitty_view; "
+        "assert 'cv2' not in sys.modules; "
+        "assert 'PIL' not in sys.modules"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_drag_dividers_restore_and_reset(
+    backend, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pytest.importorskip("cv2")
     import numpy as np
 
     from rpent.dashboard.terminal import view
     from rpent.dashboard.terminal.layout import Layout
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    monkeypatch.setattr(view, "mode", "kitty")
     _, session = backend
     monkeypatch.setattr(session, "tick", lambda: None)
     session.state["frame_available"] = {"agentview": True}
     session.frame = Mock(return_value=np.zeros((32, 32, 3), dtype=np.uint8))
-    ui = view.Dashboard(session)
+    ui = view.Dashboard(session, theme=view.TerminalTheme.detect(mode="kitty"))
     ui.draw(138, 43)
     defaults = ui.layout.bounds
     line = defaults[2]
@@ -516,7 +763,9 @@ def test_drag_dividers_restore_and_reset(backend, monkeypatch, tmp_path):
     ui.close()
 
 
-def test_layout_invalid_state_and_clamping(tmp_path, monkeypatch):
+def test_layout_invalid_state_and_clamping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from rpent.dashboard.terminal.layout import Layout
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))

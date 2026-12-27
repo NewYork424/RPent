@@ -12,18 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dashboard commands, operator prompts and read-only views."""
+"""Dashboard commands, operator prompts, and read-only views."""
+
+from __future__ import annotations
 
 import json
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any
 
 import httpx
 
 from . import client as api
 from . import terminal_format as run
 
-local_commands = {
+local_commands: dict[str, str] = {
     "task": "Show task or draft a new one",
     "env": "Environment components",
     "am": "Action model",
@@ -45,29 +49,39 @@ local_commands = {
     "primitives": "Show manual action schemas",
     "timeline": "All actions",
 }
-writes = {
+writes: dict[str, str] = {
     "interrupt": "Interrupt busy planner",
     "withdraw": "Withdraw pending message by ID",
     "model": "Set next task model",
     "check": "Check LLM connectivity",
     "primitive": "Execute · /primitive NAME {JSON}",
 }
-replies = {"done", "abort", "continue", "success", "failure"}
+replies: set[str] = {"done", "abort", "continue", "success", "failure"}
+
+
+def _discard_movie_future(job: Future[Any]) -> None:
+    """Close a downloaded ``Movie`` when its request was invalidated."""
+    if not job.cancelled() and job.exception() is None:
+        result = job.result()
+        if isinstance(result, api.Movie):
+            result.close()
 
 
 class Controls:
-    """Share command dispatch between text and full-screen clients."""
+    """Share command dispatch between text and full-screen terminal clients."""
 
     supports_video = False
 
-    def __init__(self, session: api.Client):
+    def __init__(self, session: api.Client) -> None:
         self.session = session
-        self.task_spec = session.spec["task"]
-        self.movie = None
-        self.detail = []
+        self.task_spec: dict[str, Any] = session.spec["task"]
+        self.movie: api.Movie | None = None
+        self.detail: list[str] = []
         self.pool = ThreadPoolExecutor(max_workers=1)
-        self.job = None
-        self.context = session.context
+        self.job: Future[Any] | None = None
+        self.job_name = ""
+        self.job_context: dict[str, Any] = {}
+        self.context: dict[str, Any] = session.context
         self.view = "trace"
         self.cam = next(iter(session.cameras), "")
         self.buf = ""
@@ -77,21 +91,21 @@ class Controls:
         self.choice = 0
         self.note = ""
         self.done = False
-        self.last = None
-        self.imagekey = None
+        self.last: Any = None
+        self.imagekey: Any = None
         self.started = time.monotonic()
         self.pasting = False
-        self.intro = None
-        self.splash_size = None
-        self.badge_frame = None
-        self.pulsing_rows = []
-        self.dot_tone = None
-        self.hits = []
+        self.intro: float | None = None
+        self.splash_size: tuple[int, int] | None = None
+        self.badge_frame: Any = None
+        self.pulsing_rows: list[int] = []
+        self.dot_tone: str | None = None
+        self.hits: list[tuple[int, int, int, str]] = []
         self.text_start = 0
 
     @property
-    def commands(self) -> dict:
-        """Only suggest replies that apply to the current operator request."""
+    def commands(self) -> dict[str, str]:
+        """Return commands and operator replies valid in the current session state."""
         s = self.session
         result = {self.task_spec["command"].lstrip("/"): self.task_spec["usage"]}
         result.update({k: v for k, v in local_commands.items() if k not in result})
@@ -106,12 +120,14 @@ class Controls:
             op = s.state["operator"]
             kind = (op["pending"] or {}).get("kind")
             if s.state["session_state"] != "switch_pending":
-                options = {
-                    "reset": ["done", "abort"],
-                    "verdict": ["success", "failure", "continue"],
-                }.get(kind, [])
+                options = list(
+                    {
+                        "reset": ["done", "abort"],
+                        "verdict": ["success", "failure", "continue"],
+                    }.get(kind, [])
+                )
                 if op["active"] and op["exploration"] and kind != "reset":
-                    options.extend(["failure", "abort"])
+                    options.extend(["success", "failure", "abort"])
                 result.update(dict.fromkeys(options, "Operator reply"))
         return result
 
@@ -146,22 +162,39 @@ class Controls:
             )
         )
 
+    @property
+    def manual_video_active(self) -> bool:
+        """Return whether a manual episode/action video is playing or downloading."""
+        return self.movie is not None or (
+            self.job is not None and self.job_name == "video"
+        )
+
     def live(self) -> None:
-        """Release playback and restore the current camera."""
-        if self.movie:
+        """Release active or in-flight manual video playback and restore the camera."""
+        if self.movie is not None:
             self.movie.close()
             self.movie = None
             self.last = None
+        if self.job is not None and self.job_name == "video":
+            pending_job = self.job
+            self.job = None
+            self.job_name = ""
+            self.note = ""
+            pending_job.add_done_callback(_discard_movie_future)
+            pending_job.cancel()
 
     def close(self) -> None:
         """Finish outstanding work before closing the shared HTTP client."""
         self.live()
+        pending_job = self.job
+        pending_name = self.job_name
+        self.job = None
         self.pool.shutdown(wait=True)
-        if self.job and self.job_name == "video" and not self.job.exception():
-            self.job.result().close()
+        if pending_job is not None and pending_name == "video":
+            _discard_movie_future(pending_job)
 
     def tick(self) -> None:
-        """Consume background results only in the originating session."""
+        """Advance session polling and consume background results safely."""
         self.session.tick()
         current = self.session.context
         if current != self.context:
@@ -178,10 +211,12 @@ class Controls:
             self.context = current
         if self.job and self.job.done():
             job, self.job = self.job, None
+            job_name = self.job_name
+            self.job_name = ""
             self.note = ""
             try:
                 result = job.result()
-                if self.job_name == "video":
+                if job_name == "video":
                     if self.job_context != current:
                         result.close()
                     else:
@@ -190,7 +225,7 @@ class Controls:
                         self.note = "Playing · Esc to return"
                         self.last = None
                 elif self.job_context == current:
-                    self.view = self.job_name
+                    self.view = job_name
                     self.detail = [api.pretty(result)]
                     self.note = (
                         "Check failed"
@@ -201,15 +236,17 @@ class Controls:
             except Exception as exc:
                 self.note = str(exc)
 
-    def background(self, name, fn, *args):
+    def background(self, name: str, fn: Callable[..., Any], *args: Any) -> None:
+        """Submit one foreground command (``/check``, ``/primitive``, ``/video``)."""
         if self.job:
             raise ValueError("Wait for the previous request")
         self.job_name = name
-        self.job_context = self.context
+        self.job_context = dict(self.context)
         self.job = self.pool.submit(fn, *args)
         self.note = name + "…"
 
-    def task_text(self):
+    def task_text(self) -> str:
+        """Return the active task label or opening user instruction."""
         session = self.session
         return (session.state.get("current_task") or {}).get("label") or next(
             (
@@ -220,17 +257,20 @@ class Controls:
             "",
         )
 
-    def model(self):
+    def model(self) -> str:
+        """Return the short model name configured for the current session."""
         session = self.session
         return (session.config.get("model") or "").split("/")[-1]
 
-    def component(self, role):
+    def component(self, role: str) -> dict[str, Any]:
+        """Return the first runtime component descriptor with ``role``."""
         session = self.session
         return next(
             (c for c in session.spec["runtime_components"] if c.get("role") == role), {}
         )
 
-    def components(self, am):
+    def components(self, am: bool) -> list[dict[str, Any]]:
+        """Return action-model components (``am=True``) or non-AM components."""
         session = self.session
         return [
             c
@@ -238,7 +278,8 @@ class Controls:
             if (c.get("role") == "action_model") == am
         ]
 
-    def info(self, name):
+    def info(self, name: str) -> list[str]:
+        """Return lines rendered for read-only view ``name``."""
         session = self.session
         commands = self.commands
         task_spec = self.task_spec
@@ -290,7 +331,8 @@ class Controls:
             return [text for _, text in api.trace(session.events)]
         return self.detail
 
-    def matches(self):
+    def matches(self) -> list[str]:
+        """Return autocomplete candidates for the current input buffer."""
         commands = self.commands
         task_spec = self.task_spec
         if not self.buf.startswith("/"):
@@ -318,7 +360,8 @@ class Controls:
             if str(x).startswith(partial) and str(x) != partial
         ]
 
-    def select(self, value):
+    def select(self, value: str) -> None:
+        """Accept a completion menu item, executing local views immediately."""
         if (
             value.split()[0][1:] not in local_commands
             or value == self.task_spec["command"]
@@ -332,7 +375,7 @@ class Controls:
         self.cursor = self.choice = 0
 
     def submit(self, s: str) -> None:
-        """Route commands through the same endpoints as the browser."""
+        """Route commands through the same HTTP endpoints as the browser."""
         self.note = ""
         self.offset = 0
         try:
@@ -342,6 +385,7 @@ class Controls:
             self.note = str(exc)
 
     def dispatch(self, s: str) -> None:
+        """Parse and execute one slash command or operator message."""
         session = self.session
         state = session.state
         interaction = state["interaction"]

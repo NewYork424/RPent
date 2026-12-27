@@ -14,12 +14,13 @@
 
 """Render Dashboard images in terminal cells or with inline graphics."""
 
+from __future__ import annotations
+
 import fcntl
 import struct
 import sys
 import termios
-
-import cv2
+from typing import Any
 
 from . import kitty_view
 from . import terminal_format as run
@@ -29,9 +30,12 @@ def cell_ratio() -> float:
     """Read the pixel aspect ratio of a single terminal cell."""
     if not sys.stdout.isatty():
         return 2.0
-    rows, cols, px, py = struct.unpack(
-        "HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8))
-    )
+    try:
+        rows, cols, px, py = struct.unpack(
+            "HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8))
+        )
+    except OSError:
+        return 2.43
     if rows and px and py and cols:
         ratio = py * cols / (rows * px)
         if 1.2 <= ratio <= 3.5:
@@ -40,9 +44,39 @@ def cell_ratio() -> float:
 
 
 def picture(
-    frame, x: int, y: int, w: int, h: int, *, mode: str, true: bool, bg: str, fg: str
+    frame: Any,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    *,
+    mode: str,
+    true: bool,
+    bg: str,
+    fg: str,
+    kitty_pane: kitty_view.KittyPane | None = None,
 ) -> str:
-    """Fit the frame inside the available area without stretching."""
+    """Fit ``frame`` inside the target cell area without stretching.
+
+    Args:
+        frame: OpenCV BGR image array.
+        x: 1-based starting column.
+        y: 1-based starting row.
+        w: Width in terminal columns.
+        h: Height in terminal rows.
+        mode: Image rendering mode (``kitty``, ``iterm``, ``blocks``, ``ascii``, ``off``).
+        true: Whether 24-bit truecolor ANSI escapes are supported.
+        bg: Background ANSI escape sequence.
+        fg: Foreground ANSI escape sequence.
+        kitty_pane: Instance-owned :class:`KittyPane` for double-buffered Kitty slots.
+
+    Returns:
+        Terminal escape sequence string rendering the frame.
+    """
+    if mode == "off" or w <= 0 or h <= 0:
+        return ""
+    import cv2
+
     # Letterbox instead of stretching cameras of different aspect ratios.
     fh, fw = frame.shape[:2]
     target = w / (h * cell_ratio())
@@ -53,11 +87,10 @@ def picture(
             frame, dy, dy, dx, dx, cv2.BORDER_CONSTANT, value=(11, 11, 11)
         )
     if mode == "kitty":
-        return kitty_view.camera.render(frame, x, y, w, h)
+        pane = kitty_pane if kitty_pane is not None else kitty_view.KittyPane(101)
+        return pane.render(frame, x, y, w, h)
     if mode == "iterm":
         return run.image(y, x, w, h, run.encode(frame))
-    if mode == "off":
-        return ""
     pix = cv2.resize(frame, (w, h * 2), interpolation=cv2.INTER_AREA)
     if mode == "ascii":
         levels = "  .:;-=+*#%@"
@@ -71,19 +104,19 @@ def picture(
         )
     rgb = pix[:, :, ::-1].tolist()
 
-    def tone(p, b):
-        r, g, a = p
+    def tone(pixel: list[int], base: int) -> str:
+        r, g, b = pixel
         if true:
-            return f"{run.E}[{b};2;{r};{g};{a}m"
-        v = 16 + 36 * round(r / 51) + 6 * round(g / 51) + round(a / 51)
-        return f"{run.E}[{b};5;{v}m"
+            return f"{run.E}[{base};2;{r};{g};{b}m"
+        value = 16 + 36 * round(r / 51) + 6 * round(g / 51) + round(b / 51)
+        return f"{run.E}[{base};5;{value}m"
 
     return (
         "".join(
             run.pos(y + i, x)
             + "".join(
-                tone(p, 38) + tone(q, 48) + "▀"
-                for p, q in zip(rgb[i * 2], rgb[i * 2 + 1])
+                tone(top, 38) + tone(bottom, 48) + "▀"
+                for top, bottom in zip(rgb[i * 2], rgb[i * 2 + 1], strict=True)
             )
             for i in range(h)
         )

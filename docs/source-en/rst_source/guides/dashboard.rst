@@ -1,60 +1,11 @@
 Interactive Usage
 =================
 
-Use the terminal to enter instructions, or the Dashboard to submit tasks and
-watch planner output, cameras, and actions in a browser. The examples use
-LIBERO after :doc:`../get_started/quickstart`; install other platforms through their
+Use ``--tui`` to steer a single run in the terminal, or use the Dashboard in a
+browser or terminal (``rpent tui``) to submit tasks and inspect planner output,
+cameras, and actions. The examples use LIBERO after
+:doc:`../get_started/quickstart`; install other platforms through their
 environment guides first.
-
-Terminal Dashboard
-------------------------
-
-Install the optional terminal client from the repository root in your existing
-RPent environment. Start a local Dashboard after installing the robot and planner.
-
-.. code-block:: bash
-
-   python -m pip install -e '.[tui]'
-   rpent tui --robot libero --planner claude_code --model claude-opus-4-8
-
-The local command starts an interactive Dashboard on loopback. Exiting the client
-stops that session. If the backend requires confirmation at startup, start it separately.
-
-To attach, replace the example URL below with the URL printed by the Dashboard.
-Attaching defaults to read-only
-and leaves the server running on exit. Add ``--interactive`` to submit commands.
-
-.. code-block:: bash
-
-   rpent tui --connect http://127.0.0.1:8080
-
-Type ``/`` to see the connected robot's task command and available replies. Tab
-completes a command and Enter submits it. Use ``/messages`` and ``/withdraw ID``
-to inspect and withdraw pending messages. Esc closes the current view or clears
-the input. If the planner is busy and the input field in the agent view is empty,
-press Esc to request an interrupt.
-
-* Use ``/status`` for runtime and usage, ``/check`` to test the configured model,
-  and ``/model NAME`` to select the model for the next task.
-* Click an action or enter ``/step N`` to inspect it. Use ``/video N`` for a recorded
-  action, ``/video`` for the episode, and ``/camera`` to switch cameras.
-* Use ``/primitives`` to inspect schemas. When manual control is available,
-  ``/primitive NAME JSON`` executes the action immediately. The arguments must be
-  a JSON object. On hardware, this command can move the robot.
-
-Drag the vertical divider to resize the two panes. Drag the horizontal divider
-to adjust the space for the camera and action timeline. The terminal saves the
-layout on this computer. Double-click either divider to restore both defaults.
-
-When Agentview is selected, the client plays each available action clip after
-the action finishes, then returns to the latest camera frame. The clip number
-identifies the recorded action. Use ``/live`` to skip the replay. During automatic
-playback, Esc still requests an interrupt from a busy planner when the agent
-input is empty. During a manually selected video, Esc closes the video.
-
-The full-screen client uses a UTF-8 POSIX terminal. Kitty and iTerm2 can show
-inline images. Other terminals use text cells. Use ``--plain`` for line input or
-``--status`` for a single snapshot of an existing session.
 
 .. _terminal-interaction:
 
@@ -184,3 +135,64 @@ Inspect Results and End the Session
 After a task ends, review the action timeline and video; use the environment guide for its success criterion. The run output reports the artifact directory, including ``transcript_*.json``. Closing the browser does not stop backend services; press Ctrl+C in the launch terminal to end the session.
 
 The default bind address is ``127.0.0.1``. For remote access, use the SSH forwarding instructions in :doc:`advanced_deployment`.
+
+.. _terminal-dashboard:
+
+Terminal Dashboard
+------------------
+
+Run ``rpent tui`` in an installed RPent robot or planner environment to control
+a Dashboard Session directly from the terminal. Text-only modes (``--plain``,
+``--status``, or ``RPENT_IMAGES=off``) need no extra packages; for camera and
+video rendering in a standalone environment, install ``tool-tui`` with
+``./rpent-install.sh install tool-tui``.
+
+Start a local loopback Dashboard Session with standard Dashboard flags:
+
+.. code-block:: bash
+
+   rpent tui --robot libero --planner claude_code --model claude-opus-4-8
+
+Exiting the client stops that local session. If the robot requires operator
+confirmation at startup, start the Dashboard separately and attach to it.
+
+To attach to a running Dashboard, replace the URL below with the one printed on
+startup. Attached sessions are read-only by default and leave the server running
+on exit; pass ``--interactive`` to send commands:
+
+.. code-block:: bash
+
+   rpent tui --connect http://127.0.0.1:8080
+
+Type ``/`` to list the robot's task command and available replies. Tab completes
+a command and Enter submits it. Use ``/messages`` and ``/withdraw ID`` to
+inspect and withdraw queued messages. Esc closes the active view or clears the
+input; when the planner is busy and the agent input is empty, Esc requests an
+interrupt.
+
+* Use ``/status`` for runtime and usage, ``/check`` to test the configured
+  model, and ``/model NAME`` to select the model for the next task.
+* Click an action or enter ``/step N`` to inspect it. Use ``/video N`` for a
+  recorded action, ``/video`` for the episode, and ``/camera`` to switch
+  cameras.
+* Use ``/primitives`` to inspect schemas. When manual control is available,
+  ``/primitive NAME JSON`` runs the action immediately with a JSON object of
+  arguments.
+
+.. warning::
+
+   On physical robots, ``/primitive`` executes immediately and can move the arm.
+
+Drag the vertical divider to resize the panes, or drag the horizontal divider to
+adjust the camera and action timeline height. The terminal saves the layout
+locally; double-click either divider to restore the defaults.
+
+When the primary camera is selected, the client plays each newly recorded action
+clip after the action finishes, then returns to the latest camera frame. Use
+``/live`` to skip replay. During automatic playback, Esc still interrupts a busy
+planner when the agent input is empty; during a manually started video, Esc
+closes the video instead.
+
+The full-screen interface uses a UTF-8 POSIX terminal. Kitty and iTerm2 display
+inline images, while other terminals use text cells. Use ``--plain`` for line
+input or ``--status`` for a single snapshot of an existing session.

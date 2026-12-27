@@ -14,6 +14,8 @@
 
 """Mouse-resizable terminal panes, stored separately from robot configuration."""
 
+from __future__ import annotations
+
 import json
 import os
 import tempfile
@@ -22,33 +24,40 @@ from pathlib import Path
 
 
 class Layout:
-    def __init__(self):
+    """Persist and compute user-resizable terminal pane ratios."""
+
+    def __init__(self) -> None:
         root = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
         self.path = Path(root) / "rpent" / "terminal-layout.json"
-        self.width = self.height = None
-        self.drag = self.click = self.bounds = None
+        self.width: float | None = None
+        self.height: float | None = None
+        self.drag: tuple[str, int, int] | None = None
+        self.click: tuple[str, int, int, float] | None = None
+        self.bounds: tuple[int, int, int, int] | None = None
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             for key in ("width", "height"):
                 value = data.get(key) if isinstance(data, dict) else None
                 if type(value) in (float, int) and 0 < value < 1:
-                    setattr(self, key, value)
+                    setattr(self, key, float(value))
         except (OSError, ValueError):
             pass
 
-    def save(self):
+    def save(self) -> None:
+        """Atomically persist pane ratios to the user state directory."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
-            dir=self.path.parent, delete=False, mode="w"
-        ) as f:
+            dir=self.path.parent, delete=False, mode="w", encoding="utf-8"
+        ) as handle:
             try:
-                json.dump({"width": self.width, "height": self.height}, f)
-                f.close()
-                os.replace(f.name, self.path)
+                json.dump({"width": self.width, "height": self.height}, handle)
+                handle.close()
+                os.replace(handle.name, self.path)
             finally:
-                Path(f.name).unlink(missing_ok=True)
+                Path(handle.name).unlink(missing_ok=True)
 
-    def panes(self, cols, last, aspect):
+    def panes(self, cols: int, last: int, aspect: float) -> tuple[int, int]:
+        """Compute ``(left_width, media_height)`` clamped to terminal bounds."""
         left = max(37, min(cols - 35, round(cols * (self.width or 0.53))))
         if self.height is None:
             height = min(round((cols - left - 3) / aspect), last - 10)
@@ -58,7 +67,12 @@ class Layout:
         self.bounds = cols, last, left + 1, height + 5
         return left, height
 
-    def pointer(self, button, x, y, released):
+    def pointer(self, button: int, x: int, y: int, released: bool) -> bool:
+        """Handle divider drag and double-click reset mouse events.
+
+        Returns:
+            ``True`` if the layout consumed the pointer event.
+        """
         if not self.bounds:
             return False
         cols, last, line, row = self.bounds

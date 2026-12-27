@@ -21,66 +21,103 @@ import tempfile
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import httpx
 
 
 class Client:
-    """Monitor one Dashboard. The server owns all command validation and execution."""
+    """Monitor one Dashboard over HTTP and SSE.
 
-    def __init__(self, url: str, *, interactive: bool = False):
+    The server owns all command validation and execution. ``self.http`` serves
+    main-thread reads and writes, while SSE streaming (``_watch``) and
+    background video downloads (``movie``) use dedicated ``httpx.Client``
+    instances so worker threads never share a transport with the UI loop.
+    """
+
+    def __init__(self, url: str, *, interactive: bool = False) -> None:
         self.interactive = interactive
-        self.http = httpx.Client(base_url=url.rstrip("/"), timeout=3, trust_env=False)
+        self._base_url = url.rstrip("/")
+        self.http = self._make_http(timeout=3)
+        self._stream_lock = threading.Lock()
+        self._stream_http: httpx.Client | None = None
         self.changed = threading.Event()
         # SSE delivers complete state projections. Coalesce bursts without losing
         # transcript or timeline entries, which have their own server cursors.
-        self.snapshots = deque(maxlen=1)
+        self.snapshots: deque[dict[str, Any]] = deque(maxlen=1)
         self.closed = threading.Event()
-        self.timeline = []
-        self._orientation = None
-        self.events = []
-        self.state = {}
+        self.timeline: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []
+        self.state: dict[str, Any] = {}
         self.error = ""
         self.rev = 0
         self.last_poll = 0.0
-        self.config = {}
-        self.worker = None
+        self.last_config = 0.0
+        self.config: dict[str, Any] = {}
+        self.worker: threading.Thread | None = None
         try:
-            self.spec = self.get("/api/commands")
+            self.spec: dict[str, Any] = self.get("/api/commands")
             self.refresh()
         except Exception:
             self.http.close()
             raise
 
-    def get(self, path: str, **params):
-        """Read a JSON resource."""
+    def _make_http(self, *, timeout: float) -> httpx.Client:
+        """Create an ``httpx.Client`` bound to this Dashboard base URL."""
+        return httpx.Client(
+            base_url=self._base_url,
+            timeout=timeout,
+            trust_env=False,
+        )
+
+    def get(self, path: str, **params: Any) -> dict[str, Any]:
+        """Read a JSON resource from the Dashboard server."""
         return self.http.get(path, params=params).raise_for_status().json()
 
     def listen(self) -> None:
-        """Watch snapshot notifications with polling as a fallback."""
+        """Start the background SSE watcher thread with polling fallback."""
         if self.worker is None:
             self.worker = threading.Thread(target=self._watch, daemon=True)
             self.worker.start()
 
-    def _watch(self):
-        while not self.closed.is_set():
-            try:
-                with self.http.stream(
-                    "GET", "/api/session/stream", timeout=22
-                ) as response:
-                    response.raise_for_status()
-                    for line in response.iter_lines():
-                        if self.closed.is_set():
-                            return
-                        if line.startswith("data:"):
-                            self.snapshots.append(json.loads(line[5:]))
-            except (httpx.HTTPError, RuntimeError, ValueError):
-                self.changed.set()
-            self.closed.wait(1)
+    def _watch(self) -> None:
+        stream_http = self._make_http(timeout=22)
+        with self._stream_lock:
+            if self.closed.is_set():
+                if stream_http is not self.http:
+                    stream_http.close()
+                return
+            self._stream_http = stream_http
+        try:
+            while not self.closed.is_set():
+                try:
+                    with stream_http.stream(
+                        "GET", "/api/session/stream", timeout=22
+                    ) as response:
+                        response.raise_for_status()
+                        for line in response.iter_lines():
+                            if self.closed.is_set():
+                                return
+                            if line.startswith("data:"):
+                                self.snapshots.append(json.loads(line[5:]))
+                except (httpx.HTTPError, RuntimeError, ValueError):
+                    if self.closed.is_set():
+                        return
+                    self.changed.set()
+                self.closed.wait(1)
+        finally:
+            should_close = False
+            with self._stream_lock:
+                if self._stream_http is stream_http:
+                    self._stream_http = None
+                    should_close = True
+            if should_close and stream_http is not self.http:
+                stream_http.close()
 
-    def refresh(self, snapshot: dict | None = None) -> None:
+    def refresh(self, snapshot: dict[str, Any] | None = None) -> None:
         """Apply an incremental update, resetting both cursors on task changes."""
         self.last_poll = time.monotonic()
         if snapshot is None:
@@ -136,7 +173,7 @@ class Client:
                 self.refresh()
             elif self.snapshots:
                 self.refresh(self.snapshots.pop())
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             self.error = str(exc)
             self.rev += 1
 
@@ -144,7 +181,7 @@ class Client:
     def camera_sources(self) -> dict[str, str]:
         """Group Dashboard frame variants by view, preferring high resolution."""
         available = self.state["frame_available"]
-        sources = {}
+        sources: dict[str, str] = {}
         for kind, ready in available.items():
             if ready:
                 view = kind.removesuffix("_high").removesuffix("_policy")
@@ -158,14 +195,22 @@ class Client:
 
     @property
     def cameras(self) -> list[str]:
-        """Logical views in backend order, shared by tabs and /camera."""
+        """Logical camera views in backend order, shared by tabs and ``/camera``."""
         return list(self.camera_sources)
 
-    def frame(self, cam: str):
-        """Decode a camera PNG, tolerating disappearance during task changes."""
+    @property
+    def primary_camera(self) -> str:
+        """Return the primary camera name for automatic action-clip replay."""
+        explicit = self.spec.get("primary_camera")
+        if isinstance(explicit, str) and explicit in self.camera_sources:
+            return explicit
+        return next(iter(self.camera_sources), "")
+
+    def frame(self, cam: str) -> Any:
+        """Decode a camera PNG, returning ``None`` if the frame disappeared."""
         return self._frame(self.camera_sources[cam])
 
-    def _frame(self, kind: str):
+    def _frame(self, kind: str) -> Any:
         import cv2
         import numpy as np
 
@@ -177,75 +222,71 @@ class Client:
             cv2.IMREAD_COLOR,
         )
 
-    def _mirror_policy_video(self) -> bool:
-        """Compare paired Dashboard images before mirroring a policy recording."""
-        import cv2
+    def movie(self, step: int | None) -> Movie:
+        """Stream one episode or action video into a private temporary file.
 
-        state = self.state
-        available = state["frame_available"]
-        if not (available.get("agentview_policy") and available.get("agentview")):
-            return False
-        generation = state["task_generation"]
-        if self._orientation and self._orientation[0] == generation:
-            return self._orientation[1]
-        try:
-            policy = self._frame("agentview_policy")
-            camera = self._frame("agentview")
-        except (httpx.HTTPError, cv2.error):
-            return False
-        if (
-            policy is None
-            or camera is None
-            or self.state["task_generation"] != generation
-        ):
-            return False
-        if policy.shape != camera.shape:
-            policy = cv2.resize(
-                policy, camera.shape[1::-1], interpolation=cv2.INTER_AREA
-            )
-        direct = cv2.norm(policy, camera, cv2.NORM_L1)
-        flipped = cv2.norm(cv2.flip(policy, 1), camera, cv2.NORM_L1)
-        mirror = flipped < direct * 0.8
-        self._orientation = generation, mirror
-        return mirror
+        Args:
+            step: Action step number, or ``None`` for the full episode video.
 
-    def movie(self, step: int | None):
-        """Stream one episode or action into a private temporary file."""
+        Returns:
+            An open :class:`Movie` decoder that owns its temporary directory.
+        """
         path = "/api/session/video" if step is None else "/api/session/action-video"
         tmp = tempfile.TemporaryDirectory()
+        client = self._make_http(timeout=20)
         try:
             target = Path(tmp.name) / "video.mp4"
-            with self.http.stream(
+            with client.stream(
                 "GET", path, params={} if step is None else {"step": step}, timeout=20
-            ) as r:
-                r.raise_for_status()
-                with target.open("wb") as f:
-                    for block in r.iter_bytes():
-                        f.write(block)
-            return Movie(tmp, target, mirror=self._mirror_policy_video())
+            ) as response:
+                response.raise_for_status()
+                with target.open("wb") as handle:
+                    for block in response.iter_bytes():
+                        handle.write(block)
+            return Movie(tmp, target)
         except Exception:
             tmp.cleanup()
             raise
+        finally:
+            if client is not self.http:
+                client.close()
 
     def write(
-        self, path: str, payload: dict | None = None, *, method: str = "POST"
-    ) -> dict:
+        self,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        method: str = "POST",
+    ) -> dict[str, Any]:
         """Submit once, propagating server error messages without automatic retries."""
         if not self.interactive or self.error:
             raise ValueError("Read only or disconnected · nothing sent")
-        r = self.http.request(
+        response = self.http.request(
             method,
             path,
             json=payload,
             timeout=120 if path.endswith(("/primitive", "/check")) else 5,
         )
         self.changed.set()
-        if not r.is_success:
-            raise ValueError(r.json().get("error", r.reason_phrase))
-        return r.json()
+        if not response.is_success:
+            message = response.reason_phrase or f"HTTP {response.status_code}"
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict) and body.get("error"):
+                message = str(body["error"])
+            raise ValueError(message)
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid JSON response from server (HTTP {response.status_code})"
+            ) from exc
+        return data
 
     @property
-    def context(self) -> dict:
+    def context(self) -> dict[str, Any]:
         """Generation and operator prompt that the user is responding to."""
         pending = self.state["operator"]["pending"] or {}
         return {
@@ -253,8 +294,8 @@ class Client:
             "request_id": pending.get("id"),
         }
 
-    def send(self, text: str) -> dict:
-        """Send a task command, an operator reply or a steering message."""
+    def send(self, text: str) -> dict[str, Any]:
+        """Send a task command, an operator reply, or a steering message."""
         return self.write(
             "/api/session/messages", {"text": text, "operator_context": self.context}
         )
@@ -266,31 +307,39 @@ class Client:
         )
 
     def close(self) -> None:
-        """Release only client resources."""
+        """Stop the SSE watcher thread and release client HTTP transports."""
         self.closed.set()
+        with self._stream_lock:
+            stream_http = self._stream_http
+            self._stream_http = None
+        if stream_http is not None and stream_http is not self.http:
+            stream_http.close()
+        worker = self.worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
+        self.worker = None
         self.http.close()
 
 
 class Movie:
-    """Clock-driven playback that never steps the connected environment."""
+    """Clock-driven MP4 playback that never steps the connected environment."""
 
-    def __init__(self, tmp, target, *, mirror=False):
+    def __init__(self, tmp: tempfile.TemporaryDirectory[str], target: Path) -> None:
         import cv2
 
-        self.mirror = mirror
         self.tmp = tmp
         self.capture = cv2.VideoCapture(str(target))
-        self.fps = self.capture.get(cv2.CAP_PROP_FPS)
+        self.fps = float(self.capture.get(cv2.CAP_PROP_FPS))
         self.count = int(self.capture.get(cv2.CAP_PROP_FRAME_COUNT))
         if not self.capture.isOpened() or self.fps <= 0 or self.count <= 0:
             self.capture.release()
             raise ValueError("Cannot decode this video")
         self.start = time.monotonic()
         self.index = -1
-        self.last = None
+        self.last: Any = None
 
-    def frame(self):
-        """Return a frame, or None once playback finishes."""
+    def frame(self) -> Any:
+        """Return the current frame, or ``None`` once playback finishes."""
         import cv2
 
         n = int((time.monotonic() - self.start) * self.fps)
@@ -305,8 +354,6 @@ class Movie:
             ok, self.last = self.capture.read()
             if not ok:
                 return None
-            if self.mirror:
-                self.last = cv2.flip(self.last, 1)
             self.index = n
         return self.last
 
@@ -316,14 +363,22 @@ class Movie:
         self.tmp.cleanup()
 
 
-def pretty(v):
-    return json.dumps(v, ensure_ascii=False, default=str)
+def pretty(value: Any) -> str:
+    """Format an arbitrary JSON-like value on one line."""
+    return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def call_states(events, pending="running"):
-    """Use explicit call IDs where available, otherwise pair by tool in event order."""
-    waiting = defaultdict(deque)
-    states = {}
+def call_states(
+    events: Sequence[dict[str, Any]],
+    pending: str = "running",
+) -> list[str]:
+    """Compute per-tool-call status badges from transcript events.
+
+    Uses explicit call IDs where available, otherwise pairs results with
+    pending calls by tool name in event order.
+    """
+    waiting: defaultdict[tuple[str, Any], deque[int]] = defaultdict(deque)
+    states: dict[int, str] = {}
     for i, event in enumerate(events):
         kind = event.get("type")
         if kind not in ("tool_call", "tool_result"):
@@ -335,16 +390,16 @@ def call_states(events, pending="running"):
             states[i] = pending
         elif waiting[key]:
             index = waiting[key].popleft()
-            r = event.get("result")
-            r = r if isinstance(r, dict) else {}
-            reason = r.get("stop_reason") or r.get("status")
+            result = event.get("result")
+            result_dict = result if isinstance(result, dict) else {}
+            reason = result_dict.get("stop_reason") or result_dict.get("status")
             if (
                 event.get("is_error")
                 or event.get("error")
-                or r.get("is_error")
-                or r.get("exception")
-                or r.get("error")
-                or r.get("ok") is False
+                or result_dict.get("is_error")
+                or result_dict.get("exception")
+                or result_dict.get("error")
+                or result_dict.get("ok") is False
                 or reason
                 in (
                     "failed",
@@ -363,7 +418,8 @@ def call_states(events, pending="running"):
     return list(states.values())
 
 
-def trace(events):
+def trace(events: Sequence[dict[str, Any]]) -> Iterator[tuple[str, str]]:
+    """Yield ``(kind, text)`` display rows for the agent transcript pane."""
     for event in events:
         kind = event.get("type")
         if kind == "initial_prompt":

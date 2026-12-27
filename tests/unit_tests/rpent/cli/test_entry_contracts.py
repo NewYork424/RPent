@@ -49,6 +49,7 @@ def test_entry_help_version_and_validation_errors(capsys) -> None:
         "check",
         "doctor",
         "run",
+        "tui",
         "check-llm",
         "memory",
         "flywheel",
@@ -188,6 +189,11 @@ def test_entry_dispatches_install_subcommands_in_process_and_via_script(
             ["run", "--robot", "libero"],
             "rpent.cli.main",
             ["rpent", "--robot", "libero"],
+        ),
+        (
+            ["tui", "--connect", "http://127.0.0.1:8080"],
+            "rpent.cli.terminal",
+            ["rpent tui", "--connect", "http://127.0.0.1:8080"],
         ),
         (["--robot", "libero"], "rpent.cli.main", ["rpent", "--robot", "libero"]),
         (
@@ -329,6 +335,10 @@ def test_entry_reexecs_runtime_commands_in_explicit_venv(
         (
             ["run", "--robot", "libero", "--venv", str(venv)],
             ["run", "--robot", "libero"],
+        ),
+        (
+            ["tui", "--venv", str(venv), "--robot", "libero"],
+            ["tui", "--robot", "libero"],
         ),
         (
             ["check-llm", "--planner", "api", "--venv", str(venv)],
