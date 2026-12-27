@@ -954,6 +954,11 @@ class Toolkit:
         """
         return {}
 
+    @property
+    def direct_verdict_requested(self) -> bool:
+        """Whether an operator requested an immediate run verdict."""
+        return False
+
     def write_recipe(self, recipe_tag: str) -> str | None:
         """Write a replay recipe for this robot, if supported."""
         return None

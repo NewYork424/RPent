@@ -34,10 +34,21 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from rpent.cli.checkout import CheckoutNotFoundError, exec_process, resolve_checkout
+from rpent.cli.checkout import (
+    CheckoutNotFoundError,
+    exec_process,
+    extract_flag_value,
+    resolve_checkout,
+)
 
 INSTALL_SUBCOMMANDS = frozenset({"install", "list", "check", "doctor"})
-RUNTIME_SUBCOMMANDS = frozenset({"run", "check-llm", "memory", "flywheel"})
+_RUNTIME_MODULES: dict[str, tuple[str, str]] = {
+    "run": ("rpent.cli.main", "rpent"),
+    "check-llm": ("rpent.cli.check_llm", "rpent check-llm"),
+    "memory": ("rpent.cli.memory", "rpent memory"),
+    "flywheel": ("rpent.cli.flywheel", "rpent flywheel"),
+}
+RUNTIME_SUBCOMMANDS = frozenset(_RUNTIME_MODULES)
 ALL_SUBCOMMANDS = INSTALL_SUBCOMMANDS | RUNTIME_SUBCOMMANDS
 
 _REEXEC_ENV = "RPENT_CLI_REEXEC"
@@ -279,15 +290,14 @@ def _dispatch_runtime(
     explicit_venv: Path | None,
     repo_root: Path | None,
 ) -> int:
-    if command == "run":
-        run_root, run_venv, run_rest = _peel_leading_options(rest)
-        if run_root:
-            raise ValueError("--root applies only to install, list, check, and doctor")
-        if run_venv is not None:
-            if explicit_venv is not None:
-                raise ValueError("--venv specified more than once")
-            explicit_venv = run_venv
-            rest = run_rest
+    raw_root, rest = extract_flag_value(rest, "--root")
+    if raw_root is not None:
+        raise ValueError("--root applies only to install, list, check, and doctor")
+    raw_venv, rest = extract_flag_value(rest, "--venv")
+    if raw_venv is not None:
+        if explicit_venv is not None:
+            raise ValueError("--venv specified more than once")
+        explicit_venv = Path(raw_venv)
 
     # Only the global launcher passes repo_root; a venv's own `rpent` stays put.
     target_venv = (
@@ -299,14 +309,9 @@ def _dispatch_runtime(
         reexec_args = [command, *rest] if command in RUNTIME_SUBCOMMANDS else list(rest)
         return _reexec_in_venv(target_venv, reexec_args, repo_root=repo_root)
 
-    module_map = {
-        "run": ("rpent.cli.main", "rpent"),
-        "direct": ("rpent.cli.main", "rpent"),
-        "check-llm": ("rpent.cli.check_llm", "rpent check-llm"),
-        "memory": ("rpent.cli.memory", "rpent memory"),
-        "flywheel": ("rpent.cli.flywheel", "rpent flywheel"),
-    }
-    module_name, prog = module_map[command]
+    module_name, prog = (
+        _RUNTIME_MODULES["run"] if command == "direct" else _RUNTIME_MODULES[command]
+    )
     try:
         module = importlib.import_module(module_name)
     except ModuleNotFoundError as exc:
@@ -387,12 +392,16 @@ def main(
             sys.stderr.write(f"rpent: {exc}\n")
             return 2
     if first.startswith("-"):
-        return _dispatch_runtime(
-            "direct",
-            remaining,
-            explicit_venv=venv_path,
-            repo_root=repo_root,
-        )
+        try:
+            return _dispatch_runtime(
+                "direct",
+                remaining,
+                explicit_venv=venv_path,
+                repo_root=repo_root,
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"rpent: {exc}\n")
+            return 2
 
     valid = ", ".join(sorted(ALL_SUBCOMMANDS))
     sys.stderr.write(

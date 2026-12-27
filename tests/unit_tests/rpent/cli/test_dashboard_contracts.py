@@ -221,6 +221,7 @@ def test_dashboard_task_overrides_preserve_args_and_finalize_task_args(
         emit=lambda event: None,
         bind_toolkit=lambda tk: None,
         unbind_toolkit=lambda tk: None,
+        report_task_warning=lambda warning: None,
     )
 
     # 1) Native session with task overrides keeps base args and passes task_args to RunFinalizationContext.

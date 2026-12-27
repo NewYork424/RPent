@@ -1168,6 +1168,7 @@ def test_full_cli_calls_robot_result_finalizer_without_robot_special_case(
     class FakeToolkit:
         memory = SimpleNamespace()
         closed = False
+        direct_verdict_requested = False
         state = EnvState(tmp_path / "state")
         drained = False
 
@@ -1906,7 +1907,11 @@ def test_main_records_adapted_system_prompt_and_normalized_policy_in_task_snapsh
         cli,
         "get_toolkit",
         lambda *a, **kw: SimpleNamespace(
-            memory=None, state=object(), list_tools=lambda: (), close=lambda: None
+            memory=None,
+            state=object(),
+            direct_verdict_requested=False,
+            list_tools=lambda: (),
+            close=lambda: None,
         ),
     )
     monkeypatch.setattr(cli, "planner_policy", _planner_policy)
