@@ -48,7 +48,7 @@ def _make_ctx(
     events: HistoryStore | None = None,
     observation: ObservationSnapshot | None = None,
     turn: int = 1,
-    namespace_epoch: int = 0,
+    memo: dict[str, object] | None = None,
     extra_instruction: str | None = None,
 ) -> TurnContext:
     return TurnContext(
@@ -57,7 +57,7 @@ def _make_ctx(
         system_prompt="System rules.",
         events=events if events is not None else HistoryStore(),
         observation=observation,
-        namespace_epoch=namespace_epoch,
+        memo=memo or {},
         limits=ExecutionLimits(
             max_turns=10,
             code_timeout_s=60.0,
@@ -107,7 +107,6 @@ def test_build_request_renders_cache_split_history_context_and_images() -> None:
             cell_id=1,
             turn=1,
             code="robo.move(dx=0.1)",
-            epoch=0,
             calls=({"tool": "move", "arguments": {"dx": 0.1}, "result": {"ok": True}},),
             elapsed_s=1.25,
             stop_reason="completed",
@@ -127,7 +126,7 @@ def test_build_request_renders_cache_split_history_context_and_images() -> None:
         events=store,
         observation=obs,
         turn=3,
-        namespace_epoch=1,
+        memo={"count": 2},
         extra_instruction="Call python(code=...).",
     )
 
@@ -163,7 +162,7 @@ def test_build_request_renders_cache_split_history_context_and_images() -> None:
     assert instruction_part == "Call python(code=...)."
     current = json.loads(current_json_str.split("\n", 1)[1])
     assert current["turn"] == 3
-    assert current["namespace_epoch"] == 1
+    assert current["memo"] == {"count": 2}
     assert current["step_index"] == 2
     assert current["attached_images"] == ["front"]
     assert current["observation"] == {"gripper": "open", "step": 2}
@@ -171,3 +170,35 @@ def test_build_request_renders_cache_split_history_context_and_images() -> None:
     assert current["budget"]["task_cells_executed"] == 1
     assert current["budget"]["task_cells_remaining"] == 9
     assert current["budget"]["scope"] == BUDGET_SCOPE_NOTE
+
+
+def test_reordered_camera_blocks_keep_their_labels_and_media_types():
+    from rpent.planner.context.adapters import (
+        request_to_openai_messages,
+        request_to_pydantic_ai,
+    )
+    from rpent.planner.stateless.observation import extract_observation
+    from rpent.planner.utils.http_mcp_server import mcp_result
+    from rpent.tools import ToolResult
+
+    original = ToolResult(
+        data={"step": 3, "images": ["front", "left", "right"]},
+        images=[_PNG, b"left", b"\xff\xd8\xffright"],
+    )
+    front, _, right = original.iter_images()
+    result = ToolResult.from_images(original.data, [right, front])
+    state, parts, step = extract_observation(result, no_images=False)
+    snapshot = ObservationSnapshot(state=state, images=tuple(parts), step_index=step)
+    request = ReconstructedHistoryStrategy().build_request(
+        _make_ctx(observation=snapshot)
+    )
+    assert request.items[0].parts[-2:] == snapshot.images
+    prompt, _ = request_to_pydantic_ai(request)
+    content = request_to_openai_messages(request)[-1]["content"]
+    blocks = mcp_result(result)["content"]
+    for i, (raw, meta) in zip((-4, -2), (right, front), strict=True):
+        assert meta.label in prompt[i] and prompt[i + 1].data == raw
+        assert meta.label in content[i]["text"]
+        assert content[i + 1]["image_url"]["url"].startswith(f"data:{meta.media_type};")
+        assert blocks[i]["text"] == meta.label
+        assert blocks[i + 1]["mimeType"] == meta.media_type

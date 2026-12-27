@@ -1,7 +1,10 @@
 Command-Line Reference
 ======================
 
-Run ``rpent --robot <name> --help`` for the full options of an environment. RPent supplies shared options; each environment adds task selection, resource paths, and service settings.
+``rpent`` is the unified command-line entry point for environment management,
+task execution, and maintenance utilities. Run ``rpent --help`` for top-level
+subcommands or ``rpent --robot <name> --help`` for an environment's full task
+options.
 
 .. code-block:: bash
 
@@ -9,6 +12,41 @@ Run ``rpent --robot <name> --help`` for the full options of an environment. RPen
    rpent --robot libero --help
    rpent --robot robocasa --help
    rpent --robot robotwin --help
+
+Subcommands
+-----------
+
+Pass ``--venv <dir>`` before ``run``, ``check-llm``, ``memory``, ``flywheel``,
+or ``--robot <name>`` to run inside a specific virtual environment without
+manual activation. Standalone aliases (``rpent-install``, ``rpent-check-llm``,
+``rpent-memory``, ``rpent-flywheel``) and direct ``rpent --robot <name> ...``
+calls remain supported.
+
+.. code-block:: bash
+
+   rpent --venv .venv-libero run --robot libero --suite libero_spatial --task 0 --seed 0
+   rpent --venv .venv-libero check-llm --planner api --model anthropic:claude-opus-4-8
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Command
+     - Purpose
+   * - ``rpent install``
+     - Install robot, simulator, model, tool, or infra components (see :doc:`../get_started/installation`).
+   * - ``rpent list`` / ``rpent check``
+     - List available components or validate manifests and dependency resolutions.
+   * - ``rpent doctor``
+     - Diagnose an installed virtual environment against its manifests.
+   * - ``rpent run``
+     - Run a robot task or Dashboard (equivalent to ``rpent --robot <name> ...``).
+   * - ``rpent check-llm``
+     - Verify planner LLM connectivity and credentials (see :doc:`configure_planner`).
+   * - ``rpent memory``
+     - Validate, merge, or reindex local task memory (see :doc:`memory`).
+   * - ``rpent flywheel``
+     - Export recorded trajectories for VLA or VLM training (see :doc:`flywheel`).
 
 Common Options
 --------------
@@ -39,13 +77,13 @@ These options control the planner, memory, output directory, and Dashboard.
      - Context construction strategy for ``--policy-mode code``: ``default`` (planner-managed conversation loop) or ``reconstructed_history`` (one Python cell per turn, rebuilding each turn's prompt from structured history; ``api`` and ``codex`` only). See :ref:`code-as-policy-stateless`.
    * - ``--policy-mode``
      - ``tools``
-     - ``tools`` (direct tool calls) or ``code`` (persistent Python cells; pair with ``--context-strategy``). ``code`` cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`code_as_policy` for setup and supported planners.
+     - ``tools`` (direct tool calls) or ``code`` (sandboxed Python cells with transactional ``memo``; pair with ``--context-strategy``). ``code`` cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`code_as_policy` for supported planners and execution limits.
    * - ``--no-am``
      - ``false``
      - Skip the action model and expose the tools that work without it. Requires ``--policy-mode code`` (errors if passed alone). See :doc:`code_as_policy` for supported robots and simulators.
    * - ``--code-timeout-s``
      - ``120``
-     - With ``--policy-mode code``, wall-clock time limit in seconds per Python cell, including robot tool calls (defaults to ``600`` with ``--context-strategy reconstructed_history``).
+     - With ``--policy-mode code``, per-cell wall-clock timeout in seconds, including robot tool calls (defaults to ``600`` with ``--context-strategy reconstructed_history``). See :ref:`code-as-policy-sandbox` for deadline and rollback semantics.
    * - ``--code-max-calls``
      - ``100``
      - With ``--policy-mode code``, maximum number of robot tool calls per Python cell (defaults to ``32`` with ``--context-strategy reconstructed_history``).
@@ -252,7 +290,7 @@ Set the credentials and endpoint for your chosen planner in the launch shell.
      - ``CODEX_API_KEY``
      - ``CODEX_BASE_URL``
 
-See :doc:`configure_planner` for model selection, endpoint precedence, and local server examples. Use ``rpent-install`` (or ``./rpent-install.sh`` from a fresh checkout) to create and diagnose component environments (see :doc:`../get_started/installation`), ``rpent-check-llm`` for connectivity checks, and ``rpent-memory`` for the operations in :doc:`memory`.
+See :doc:`configure_planner` for model selection, endpoint precedence, and local server examples.
 
 Each environment reads its own resource variables, including LIBERO’s ``PI05_CHECKPOINT_PATH`` and ``SAM3_CHECKPOINT_PATH``, RoboCasa365’s ``ROBOCASA_ASSETS_PATH``, and RoboTwin’s ``ROBOTWIN_ASSETS_PATH`` and ``LINGBOT_MODEL_PATH``.
 
@@ -280,7 +318,7 @@ environment, recording settings, and run outcome.
    * - ``transcript_*.json``
      - Planner conversation, tool calls, and completion information.
    * - ``code_policy/``
-     - Submitted Python cells, results, and logs for Code as Policy mode (``--policy-mode code``). See :ref:`code-as-policy-run-records`.
+     - Submitted Python cells (``cell_*.py``), results (``cell_*.json``), and call log (``calls.jsonl``) for Code as Policy mode (``--policy-mode code``). See :ref:`code-as-policy-run-records`.
    * - ``trajectories/<task_id>/``
      - Task records and attachments saved by ``--record-trajectory``. Exploration records are under each ``sessions/session_*/`` directory. See :doc:`flywheel`.
    * - ``episode.mp4``

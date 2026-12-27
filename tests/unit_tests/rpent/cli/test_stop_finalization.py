@@ -162,6 +162,7 @@ def test_runners_require_stop_evidence_and_preserve_finalization_fields(
     class Toolkit:
         memory = SimpleNamespace(merge_memory=lambda **kwargs: merges.append(kwargs))
         closed = False
+        direct_verdict_requested = False
 
         def cancel_active_and_wait(self):
             pass
