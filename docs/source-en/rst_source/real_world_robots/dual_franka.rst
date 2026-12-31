@@ -16,28 +16,21 @@ Install
 
 Install RPent on both Linux control nodes with matching code, Python, Ray and
 RLinf versions. Nodes running VLA or SAM3 locally need an NVIDIA GPU.
-Install ``robot-dual_franka`` into its own environment; it includes both Franka
-arms, local SAM3, and their dependencies:
+Install the Dual Franka environment with ``--robot dual_franka``; it includes
+both Franka arms, local SAM3, and their dependencies:
 
 .. code-block:: bash
 
-   git clone https://github.com/RLinf/RPent.git
-   cd RPent
-   ./rpent-install.sh install robot-dual_franka \
-     --venv .venv-dual-franka-real
+   git clone https://github.com/RLinf/RPent rpent && cd rpent
+   uv tool install ./cli
+   rpent install --robot dual_franka --venv .venv-dual-franka-real
    source .venv-dual-franka-real/bin/activate
 
-If Python package downloads are slow, set the
-`Tsinghua PyPI mirror <https://mirrors.tuna.tsinghua.edu.cn/help/pypi/>`_
-before running that install command (see :doc:`../get_started/installation` for
-other mirror and CUDA backend options):
-
-.. code-block:: bash
-
-   export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-
-The mirror changes only the Python package index; it does not proxy Git
-repositories, direct download URLs or model weights.
+For China mirrors, add ``--use-mirror`` to ``rpent install`` (see
+:doc:`../get_started/installation` for mirror and CUDA backend options). Note
+that ``--use-mirror`` accelerates PyPI, Python downloads, and GitHub clones,
+but does not rewrite direct GitHub release wheel URLs such as
+``franky-control``; you may still need proxy access for that wheel.
 
 Check libfranka compatibility with the robot firmware before connecting.
 The calibration state reader also needs libfranka development files; see the
@@ -79,7 +72,7 @@ Calibration
 -----------
 
 Both ``base_camera`` and ``d455_camera`` must be calibrated against the
-**right-arm base**. Use ``robots/dual_franka/calibration/`` or ROS
+**right-arm base**. Use the bundled Dual-Franka calibration tools or ROS
 `easy_handeye <https://github.com/IFL-CAMP/easy_handeye>`_; both export YAML.
 Wrist cameras are observation-only in the default configuration. To use a
 wrist RGBD camera for projection, configure its calibration and projection view
@@ -111,8 +104,8 @@ configuration. Then compile the state reader:
      -DCMAKE_PREFIX_PATH=/absolute/path/to/libfranka/install
    cmake --build robots/dual_franka/calibration/build --parallel
 
-The build produces ``robots/dual_franka/calibration/build/read_franka_state``. Calibration
-uses it to read robot state without moving the arm.
+The build produces ``robots/dual_franka/calibration/build/read_franka_state``.
+Calibration uses it to read robot state without moving the arm.
 
 * Local reader: omit ``--ssh-host`` when the reader and collector run on the same node.
 * Remote reader: use ``--ssh-host`` to select the reader's node and configure
@@ -165,7 +158,7 @@ address above:
    ssh -L 8767:127.0.0.1:8767 CAMERA_HOST
 
 For D455, reuse the collection command with serial ``D455_SERIAL``, URL
-``http://127.0.0.1:8765/raw/d455``, and output directory
+``http://127.0.0.1:8765/raw/d455``, and ``--output`` set to
 ``robots/dual_franka/calibration/sessions/d455-to-right``.
 
 **3. Fit and export**
@@ -254,24 +247,25 @@ Task Selection
 --------------
 
 The main example uses task ``2``. On first connection, use task ``0`` to check
-small translations, rotations and gripper actions. This is a planner-guided
-check, not a fixed automated sequence, and does not require VLA.
+small translations, rotations and gripper actions with the planner.
+If you run ``--task-id 0`` without ``--am-endpoint``, RPent skips VLA startup.
+You can omit the VLA checkpoint settings and ``--no-am``.
 
 .. list-table::
    :header-rows: 1
 
    * - ID
      - Task
-     - VLA required
+     - VLA use
    * - 0
      - Planner-guided primitive checks
-     - No
+     - Prohibited
    * - 1
      - Dirty/clean sorting of bowls and plates, with cup and utensils
-     - Yes
+     - Required
    * - 2
      - Dirty/clean sorting of bowls, plates, and two cups; no utensils
-     - Yes
+     - Optional
 
 .. note::
 
@@ -287,7 +281,10 @@ In task ``2``, chicken nuggets inside a bowl, or an egg-tart foil tray in a cup
 or on a plate, mark it as dirty. Dirty objects go into the metal basket; clean
 objects go into the cardboard box. There are no utensils.
 
-Both sorting tasks provide ``vla_right_grasp`` / ``vla_handoff`` / ``vla_left_place`` skills.
+For tasks ``1`` and ``2``, RPent starts a local VLA service by default.
+Use ``--am-endpoint`` to connect to an existing service. Both tasks offer
+``vla_right_grasp``, ``vla_handoff`` and ``vla_left_place`` with VLA enabled.
+Task ``2`` also supports direct control.
 
 .. _dual-franka-vla:
 
@@ -352,7 +349,7 @@ Start the Two-node Ray Cluster
 ------------------------------
 
 Activate the installed ``.venv-dual-franka-real`` on each node before starting Ray. The default
-placement in ``robots/dual_franka/runtime_config.py`` is:
+two-node placement is:
 
 * Node ``0`` is the Ray head: it runs RPent, the environment worker, the
   **left** arm/gripper controller, the base camera and the left wrist camera.
@@ -466,9 +463,9 @@ Complete calibration, robot configuration and Ray startup, then configure the
 planner using :doc:`../guides/configure_planner`. Before using Codex, complete
 :ref:`planner-codex-isolation`.
 
-With the model variables set, the example below runs task ``2``. Select another
-registered task with ``--task-id``. RPent starts the required
-environment and model services automatically; do not start VLA in another terminal:
+For the task ``2`` example below, set the checkpoint and normalization
+variables described above. RPent starts the environment and VLA services
+locally. Use ``--task-id`` to select another task.
 
 .. code-block:: bash
 
@@ -477,11 +474,19 @@ environment and model services automatically; do not start VLA in another termin
      --robot-config robots/dual_franka/config/example.yaml \
      --memory-profile local --memory-dir ./memory/dual_franka
 
+To run task ``2`` without loading an action model, replace the memory options
+on the last line with ``--policy-mode code --no-am``. See :ref:`code-as-policy-no-am`.
+
 Connection initializes controllers and grippers without resetting robot posture.
 The agent first calls ``request_scene_reset``: secure held objects, restore the
 tabletop and check both reset paths, then answer ``done`` to allow reset and a
 fresh observation. Motion remains blocked if confirmation or reset fails. Each
 new run/session needs its own confirmation.
+
+In evaluation mode, reply ``success`` or ``failure`` to ``request_operator_verdict``
+to let the agent finish. If you reply ``continue``, RPent clears any previous
+verdict. The agent resumes the same attempt and must ask for a new verdict
+before finishing.
 
 The example uses Codex, ``gpt-6-astra`` and ``xhigh`` reasoning. Claude Code is
 also available: replace the planner/model options with
@@ -494,6 +499,8 @@ Append options to this same command as needed:
 * ``--explore --tui`` accepts terminal feedback during exploration;
   ordinary tasks do not support ``--tui`` on its own.
 * ``--dashboard`` accepts tasks, messages and confirmations in the web input.
+  If you omit ``--task-id``, the Dashboard starts or connects to the shared
+  VLA service by default before you select a task.
   Add ``--explore`` for exploration. Do not combine it with ``--tui``.
   See :doc:`../guides/dashboard` for interface controls.
 
@@ -520,7 +527,7 @@ The extension exposes ``view_env_state``, ``view_camera_meta``, ``move_delta``,
 ``rotate_delta``, ``open_gripper``, ``close_gripper``, and ``vla_right_grasp`` / ``vla_handoff`` / ``vla_left_place``. Each
 analytic motion selects exactly one arm, ``left`` or ``right``. Mutating tools
 capture per-arm state and synchronized left-wrist, base, and right-wrist images
-in RPent's central ``EnvState``.
+in ``states.json`` and the per-step image and depth files.
 
 Attended Exploration
 --------------------

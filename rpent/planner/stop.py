@@ -23,6 +23,111 @@ STOP_CATEGORIES = frozenset(
     {"finish", "completed", "budget", "timeout", "cancelled", "error", "unknown"}
 )
 
+STOP_REASON_CATEGORIES: dict[str, str] = {
+    "finish": "finish",
+    "native_task_success": "finish",
+    "operator_finished": "finish",
+    "already_finished": "finish",
+    "success": "finish",
+    "completed": "completed",
+    "model_output": "completed",
+    "planner_completed": "completed",
+    "terminated": "completed",
+    "budget": "budget",
+    "request_limit": "budget",
+    "response_truncated": "budget",
+    "tool_limit": "budget",
+    "token_window_exceeded": "budget",
+    "act_call_limit": "budget",
+    "no_code_budget": "budget",
+    "environment_step_limit": "budget",
+    "context_length_exceeded": "budget",
+    "timeout": "timeout",
+    "wall_budget_exhausted": "timeout",
+    "episode_timeout": "timeout",
+    "interrupted": "cancelled",
+    "cancelled": "cancelled",
+    "error": "error",
+    "planner_error": "error",
+    "retry_wall_budget_exhausted": "error",
+    "host_error": "error",
+    "execution_state_unknown": "error",
+    "model_returned_without_code": "error",
+    "content_filter": "error",
+    "tool_name": "error",
+    "tool_arguments": "error",
+    "tool_parallel_violation": "error",
+    "tool_infrastructure": "error",
+    "service_error": "error",
+    "stopped": "unknown",
+}
+
+ERROR_DETAIL_REASONS = frozenset(
+    {
+        "host_error",
+        "planner_error",
+        "execution_state_unknown",
+        "model_returned_without_code",
+        "retry_wall_budget_exhausted",
+    }
+)
+NO_NEW_SESSION_REASONS = ERROR_DETAIL_REASONS | {"cancelled"}
+CLEAR_ERROR_REASONS = frozenset(
+    {
+        "token_window_exceeded",
+        "no_code_budget",
+    }
+)
+_INCOMPLETE_DELIVERY_REASONS = frozenset(
+    {
+        "retry_wall_budget_exhausted",
+        "host_error",
+        "planner_error",
+        "execution_state_unknown",
+        "tool_infrastructure",
+        "service_error",
+    }
+)
+
+
+def build_stop_info(
+    *,
+    reason: str,
+    category: str | None = None,
+    detail: str | None = None,
+    execution_certain: bool = True,
+    cleanup_complete: bool = True,
+    allow_new_session: bool = False,
+    process_interrupted: bool = False,
+    discard_scene: bool | None = None,
+    retryable: bool | None = None,
+) -> dict[str, Any]:
+    """Build a uniform ``stop_info`` dictionary shared across planners."""
+    cat = STOP_REASON_CATEGORIES.get(reason, "error") if category is None else category
+    interrupted = bool(process_interrupted)
+    delivery = (
+        not interrupted
+        and cat != "error"
+        and reason not in _INCOMPLETE_DELIVERY_REASONS
+    )
+    info: dict[str, Any] = {
+        "reason": reason,
+        "category": cat,
+        "detail": detail,
+        "execution_certain": False
+        if reason == "execution_state_unknown"
+        else bool(execution_certain),
+        "result_delivery_complete": delivery,
+        "cleanup_complete": bool(cleanup_complete),
+        "allow_new_session": bool(allow_new_session),
+        "process_interrupted": interrupted,
+    }
+    if discard_scene is not None:
+        info["discard_scene"] = bool(discard_scene)
+    if retryable is not None:
+        info["retryable"] = bool(retryable)
+    return info
+
 
 def normalize_stop_info(
     stop_info: Mapping[str, Any] | None,
@@ -58,21 +163,7 @@ def normalize_stop_info(
         )
     category = normalized.get("category")
     if not isinstance(category, str) or category not in STOP_CATEGORIES:
-        category = {
-            "finish": "finish",
-            "completed": "completed",
-            "model_output": "completed",
-            "budget": "budget",
-            "request_limit": "budget",
-            "response_truncated": "budget",
-            "tool_limit": "budget",
-            "timeout": "timeout",
-            "interrupted": "cancelled",
-            "cancelled": "cancelled",
-            "error": "error",
-            "planner_error": "error",
-            "stopped": "unknown",
-        }.get(raw_reason, "unknown")
+        category = STOP_REASON_CATEGORIES.get(raw_reason, "unknown")
     normalized.update(reason=raw_reason, category=category)
     return normalized
 

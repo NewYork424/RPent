@@ -7,16 +7,18 @@
 
 Dashboard Session 不支持 ``--env-endpoint``，因为每个 TaskRun 都需要使用新的环境服务；Dashboard 模式仍可使用 ``--am-endpoint`` 和 ``--sam3-endpoint``。
 
+在每台新部署的服务主机上，先在 RPent 仓库根目录执行一次 ``uv tool install ./cli`` 安装 ``rpent`` 启动器（前置要求与 ``bash requirements/install.sh`` 备用方式见 :doc:`../get_started/installation`）。
+
 .. _remote-libero-environment:
 
 LIBERO 环境服务
 ---------------
 
-一个环境服务固定对应一组 suite、task、seed 和最大 episode 步数，这些参数必须与 RPent 客户端完全一致。在环境主机上安装 ``sim-libero`` 并启动服务：
+一个环境服务固定对应一组 suite、task、seed 和最大 episode 步数，这些参数必须与 RPent 客户端完全一致。在环境主机上用 ``--sim libero`` 安装仿真环境并启动服务：
 
 .. code-block:: bash
 
-   ./rpent-install.sh install sim-libero --venv .venv-sim-libero
+   rpent install --sim libero --venv .venv-sim-libero
    source .venv-sim-libero/bin/activate
    export LIBERO_TYPE=pro
    python -m components.sim.libero.env_server \
@@ -34,7 +36,7 @@ Pi0.5 VLA 服务
 
 .. code-block:: bash
 
-   ./rpent-install.sh install model-openpi infra-rlinf --venv .venv-openpi
+   rpent install --model openpi --infra rlinf --venv .venv-openpi
    source .venv-openpi/bin/activate
    export PI05_CHECKPOINT_PATH=/path/to/rlinf-pi05-libero-130-fullshot-sft
    python -m components.models.openpi.server \
@@ -79,11 +81,11 @@ APXInf-robo 原生的 OpenPI WebSocket 服务不是 RPent RPC endpoint，请使�
 SAM3 服务
 ---------
 
-在 SAM3 主机上安装 ``model-sam3``，设置本地 checkpoint 路径并启动 HTTP 服务：
+在 SAM3 主机上用 ``--model sam3`` 安装模型环境，设置本地 checkpoint 路径并启动 HTTP 服务：
 
 .. code-block:: bash
 
-   ./rpent-install.sh install model-sam3 --venv .venv-sam3
+   rpent install --model sam3 --venv .venv-sam3
    source .venv-sam3/bin/activate
    export SAM3_CHECKPOINT_PATH=/path/to/sam3/sam3.pt
    python -m components.models.sam3.server \
@@ -172,12 +174,12 @@ SAM3 服务只加载一次模型，可以由多个 RPent 运行复用。
 
 在本机浏览器打开 ``http://127.0.0.1:8000``。保持 SSH 连接和服务器上的 RPent 进程运行；任务操作见 :doc:`dashboard`。
 
-用 PyRUA 连接远程服务
-----------------------
+用 Code as Policy 模式连接远程服务
+----------------------------------
 
-PyRUA 在 RPent 主机上执行 Python 代码。先在这台主机上配置 :ref:`PyRUA 沙箱 <pyrua-sandbox>`\ ，再给 :ref:`remote-connect-rpent` 中的客户端命令或上文的 Dashboard 启动命令加上 ``--policy-mode code``\ 。
+Code as Policy 模式在运行 RPent 的主机上，通过内置的 ``pydantic-monty`` 沙箱执行独立的 Python 代码单元（详见 :ref:`code-as-policy-sandbox`\ ）。给 :ref:`remote-connect-rpent` 中的客户端命令或上文的 Dashboard 启动命令加上 ``--policy-mode code``\ （使用 ``api`` 或 ``codex`` 规划器时还可同时追加 ``--context-strategy reconstructed_history``\ ，详见 :ref:`code-as-policy-stateless`\ ）。
 
-Dashboard 模式下 PyRUA 仍使用本地环境服务（仅 ``--am-endpoint`` 和 ``--sam3-endpoint`` 可指向远程）；需要连接远程 ``--env-endpoint`` 时请使用 CLI。
+使用 Dashboard 时，Code as Policy 模式仍使用本地环境服务（仅 ``--am-endpoint`` 和 ``--sam3-endpoint`` 可指向远程）；需要连接远程 ``--env-endpoint`` 时请使用 CLI。
 
 要跳过动作模型：
 

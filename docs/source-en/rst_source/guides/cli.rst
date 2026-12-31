@@ -1,14 +1,47 @@
 Command-Line Reference
 ======================
 
-Run ``rpent --robot <name> --help`` for the full options of an environment. RPent supplies shared options; each environment adds task selection, resource paths, and service settings.
+Use ``rpent`` to manage environments, run tasks, and maintain local data. Run
+``rpent --help`` for top-level subcommands or ``rpent run --robot <name> --help``
+for an environment's full task options.
 
 .. code-block:: bash
 
    rpent --help
-   rpent --robot libero --help
-   rpent --robot robocasa --help
-   rpent --robot robotwin --help
+   rpent run --robot libero --help
+
+Subcommands
+-----------
+
+To run without activating a virtual environment, pass ``--venv <dir>``
+immediately after ``rpent run``, ``rpent check-llm``, ``rpent memory``, or
+``rpent flywheel``:
+
+.. code-block:: bash
+
+   rpent run --venv .venv-libero --robot libero --suite libero_spatial --task 0 --seed 0
+   rpent check-llm --venv .venv-libero --planner api --model anthropic:claude-opus-4-8
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Command
+     - Purpose
+   * - ``rpent install``
+     - Install robot, simulator, model, tool, or infra components (see :doc:`../get_started/installation`).
+   * - ``rpent list`` / ``rpent check``
+     - List available components or validate manifests and dependency resolutions.
+   * - ``rpent doctor``
+     - Check an installed virtual environment against its manifests.
+   * - ``rpent run``
+     - Run a robot task or Dashboard (replaces the deprecated ``rpent --robot <name> ...`` shortcut).
+   * - ``rpent check-llm``
+     - Verify planner LLM connectivity and credentials (see :doc:`configure_planner`).
+   * - ``rpent memory``
+     - Validate, merge, or reindex local task memory (see :doc:`memory`).
+   * - ``rpent flywheel``
+     - Export recorded trajectories for VLA or VLM training (see :doc:`flywheel`).
 
 Common Options
 --------------
@@ -33,39 +66,43 @@ These options control the planner, memory, output directory, and Dashboard.
      - ``api`` requires a provider prefix; ``claude_code``, ``codex``, ``gemini_cli``, and ``opencode`` use their backend defaults unless overridden.
    * - ``--max-turns``
      - ``100``
-     - RPent tool-call budget for the whole task. Follow-up messages and interrupts do not reset it; see :ref:`planner-limits`.
+     - Positive integer (``>= 1``) RPent tool-call budget for the whole task. Resolved by precedence: explicit ``--max-turns`` flag > the selected ``--context-strategy`` default (``120`` for ``reconstructed_history``) > ``100``. In ``code`` mode, each Python cell counts as one call (robot tool calls inside a cell are separately capped by ``--code-max-calls``). Follow-up messages and interrupts do not reset it; see :ref:`planner-limits`.
+   * - ``--context-strategy``
+     - ``default``
+     - Context construction strategy for ``--policy-mode code``: ``default`` (planner-managed conversation loop) or ``reconstructed_history`` (one Python cell per turn, rebuilding each turn's prompt from structured history; ``api`` and ``codex`` only). See :ref:`code-as-policy-stateless`.
    * - ``--policy-mode``
      - ``tools``
-     - Set to ``code`` to let the planner call robot tools from Python. Cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`pyrua` for setup and supported planners.
+     - ``tools`` (direct tool calls) or ``code`` (sandboxed Python cells with transactional ``memo``; pair with ``--context-strategy``). ``code`` cannot be combined with ``--explore`` or ``--planner flash``. See :doc:`code_as_policy` for supported planners and execution limits.
    * - ``--no-am``
      - ``false``
-     - Skip the action model and expose the tools that work without it. Requires ``--policy-mode code`` (errors if passed alone). See :doc:`pyrua` for supported robots and simulators.
+     - Skip the action model and expose the tools that work without it. Requires ``--policy-mode code`` (errors if passed alone). See :doc:`code_as_policy` for supported robots and simulators.
    * - ``--code-timeout-s``
      - ``120``
-     - With ``--policy-mode code``, time limit in seconds per Python cell, including robot tool calls.
+     - With ``--policy-mode code``, per-cell wall-clock timeout in seconds, including robot tool calls (defaults to ``600`` with ``--context-strategy reconstructed_history``). See :ref:`code-as-policy-sandbox` for deadline and rollback semantics.
    * - ``--code-max-calls``
      - ``100``
-     - With ``--policy-mode code``, maximum number of robot tool calls per Python cell.
+     - With ``--policy-mode code``, maximum number of robot tool calls per Python cell (defaults to ``32`` with ``--context-strategy reconstructed_history``).
    * - ``--max-tokens``
      - ``8192``
      - ``api`` only: token limit per model response.
    * - ``--context-window``
      - ``—``
-     - ``api`` only: context window limit in tokens used to trigger compaction (at 80%). Defaults to the model's context length, or 200K tokens when unavailable; other planners reject this flag. See :ref:`planner-api`.
+     - Context window limit in tokens for ``api``, or for ``codex`` with ``--context-strategy reconstructed_history`` (other planners reject this flag). Controls compaction for default ``api`` runs (detecting the model's context length, or falling back to ``200000`` when unavailable) and per-turn history budgeting for ``reconstructed_history`` (detecting the model's context length, or falling back to ``300000`` for ``api``; defaulting to ``300000`` for ``codex``). See :ref:`planner-api` and :ref:`code-as-policy-stateless`.
    * - ``--reasoning-effort``
      - ``api``: ``high``; ``claude_code``, ``codex``, ``gemini_cli``, ``opencode``: ``none``
-     - Reasoning effort for online planners:
+     - Reasoning effort for online planners (defaults to ``high`` for both ``api`` and ``codex`` with ``--context-strategy reconstructed_history``):
        ``none``, ``low``, ``medium``, ``high``, or ``xhigh``, subject to backend
-       and model support. Disabling reasoning reduced the
-       average runtime from approximately 13.2 to 7.9 minutes (about 40%) in our
-       LIBERO Pro Long evaluations. Higher effort may improve task success rate
-       but can also increase task duration.
+       and model support. Gemini CLI supports up to ``high``; for Gemini CLI and
+       OpenCode, ``none`` keeps the CLI configuration. Disabling reasoning
+       reduced the average runtime from approximately 13.2 to 7.9 minutes (about
+       40%) in our LIBERO Pro Long evaluations. Higher effort may improve task
+       success rate but can also increase task duration.
    * - ``--planner-timeout-s``
      - ``—``
-     - Wall-clock timeout in seconds for online planner runs (interactive API/Claude terminal sessions are exempt). Defaults to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``.
+     - Wall-clock episode timeout in seconds for online planner runs (default terminal interactive API/Claude sessions are exempt). Defaults by precedence to ``CODEX_TIMEOUT_S`` (``codex`` only), ``GEMINI_CLI_TIMEOUT_S`` (``gemini_cli`` only), ``CELL_TIMEOUT_S``, or ``1200``. With ``--context-strategy reconstructed_history``, per-turn timeouts default to ``180`` s for ``api`` and ``300`` s for ``codex``, and can be overridden with ``RPENT_TURN_TIMEOUT_S``.
    * - ``--codex-sandbox``
      - ``full-access``
-     - Codex shell sandbox: ``read-only``, ``workspace-write``, or ``full-access``. Other planners ignore this flag.
+     - Codex shell sandbox: ``read-only``, ``workspace-write``, or ``full-access`` (defaults to ``read-only`` with ``--context-strategy reconstructed_history``). Other planners ignore this flag.
    * - ``--base-url``
      - ``—``
      - ``api`` only: override the model endpoint. ``claude_code``, ``codex``, ``gemini_cli``, and ``opencode`` use their existing backend configuration and reject this flag.
@@ -74,7 +111,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - Path to an external MCP YAML file whose ``mcp_servers`` section is registered on the robot's toolkit for every run; supported by online planners (rejected by ``flash``). See :ref:`external-mcp-servers`.
    * - ``--no-images``
      - ``false``
-     - Omit images from API planner requests. With ``--policy-mode code``, omit tool images from Python cell replies for every supported planner.
+     - Omit images from API planner requests. With ``--policy-mode code``, omit tool images from Python cell replies for every supported planner. With ``--context-strategy reconstructed_history``, ``--no-images`` omits all observation and tool images from model requests.
    * - ``--claude-code-max-budget-usd``
      - ``—``
      - Claude Code dollar budget; defaults to ``MAX_BUDGET_USD`` or 10.
@@ -248,7 +285,7 @@ Set the credentials and endpoint for your chosen planner in the launch shell.
      - ``CODEX_API_KEY``
      - ``CODEX_BASE_URL``
 
-See :doc:`configure_planner` for model selection, endpoint precedence, and local server examples. Use ``rpent-install`` (or ``./rpent-install.sh`` from a fresh checkout) to create and diagnose component environments (see :doc:`../get_started/installation`), ``rpent-check-llm`` for connectivity checks, and ``rpent-memory`` for the operations in :doc:`memory`.
+See :doc:`configure_planner` for model selection, endpoint precedence, and local server examples.
 
 Each environment reads its own resource variables, including LIBERO’s ``PI05_CHECKPOINT_PATH`` and ``SAM3_CHECKPOINT_PATH``, RoboCasa365’s ``ROBOCASA_ASSETS_PATH``, and RoboTwin’s ``ROBOTWIN_ASSETS_PATH`` and ``LINGBOT_MODEL_PATH``.
 
@@ -276,7 +313,7 @@ environment, recording settings, and run outcome.
    * - ``transcript_*.json``
      - Planner conversation, tool calls, and completion information.
    * - ``code_policy/``
-     - PyRUA code, results, and logs. See :ref:`pyrua-run-records`.
+     - Submitted Python cells (``cell_*.py``), results (``cell_*.json``), and call log (``calls.jsonl``) for Code as Policy mode (``--policy-mode code``). See :ref:`code-as-policy-run-records`.
    * - ``trajectories/<task_id>/``
      - Task records and attachments saved by ``--record-trajectory``. Exploration records are under each ``sessions/session_*/`` directory. See :doc:`flywheel`.
    * - ``episode.mp4``

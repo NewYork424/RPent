@@ -114,17 +114,19 @@ primitive requires a few additional components:
 
 1. **Implement the model server** (``components/models/<name>/server.py``). This process owns only
    the model weights and CUDA context. Give the package a
-   ``component.toml`` manifest alongside it. Use
+   ``component.toml`` manifest alongside it (set ``external_runtime = true`` if
+   the manifest installs only the RPent RPC adapter with empty ``dependencies``
+   and the model runtime runs in a separate environment). Use
    :class:`rpent.components.models.facade.BaseVLAFacade` as the base
    class, implement ``predict``, and register any additional model RPCs by
    extending ``_register_rpc``:
 
-   - The default transport is **HTTP** (JSON over ``POST /call``),
-     which works well for flat ``image + state`` payloads such as the
-     LIBERO / Pi0.5 pattern.
-   - Switch to **socket RPC** (``--transport socket``) if your obs is
-     a nested dict of numpy arrays with history stacks (avoids the
-     JSON re-encode overhead).
+   - The default transport is **HTTP** (``msgpack`` over ``POST /call`` for
+     NumPy arrays, with automatic fallback to JSON if the server only supports
+     JSON).
+   - Switch to **socket RPC** (``--transport socket``) if your obs requires
+     arbitrary Python objects or large nested NumPy histories on trusted local
+     endpoints.
 
    ``BaseVLAFacade`` registers ``vla.predict`` and serializes model calls.
    Passing ``model_meta=...`` to its constructor also registers the read-only
@@ -232,7 +234,9 @@ RPent reuses its existing LIBERO client and maps observations and predictions
 at that boundary. These backends require different checkpoints.
 
 1. Create a model package under ``components/models/`` with a
-   ``component.toml`` manifest. Its
+   ``component.toml`` manifest (set ``external_runtime = true`` when the
+   manifest declares no ``dependencies`` because the model server runs in its
+   own environment). Its
    ``server.py`` subclasses ``BaseWAMFacade``, which calls ``encode``,
    ``predict_native`` and ``decode`` in that order. Implement the three methods
    and keep whatever checkpoint state they need on the instance.

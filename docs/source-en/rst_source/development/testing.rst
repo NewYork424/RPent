@@ -12,16 +12,16 @@ Run Tests Locally
 Run Offline Tests Locally
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Set up the :ref:`PyRUA sandbox <pyrua-sandbox>` before running the full
-offline suite; PyRUA unit tests require Linux with ``nono`` and fail if
-``nono`` is missing. Single-robot offline subsets (such as
-``tests/unit_tests/robots/<name>``) run without ``nono``.
+The offline suite (including Code as Policy tests, which use the built-in
+:ref:`pydantic-monty sandbox <code-as-policy-sandbox>` across Python 3.10–3.12)
+runs on Linux without extra setup. You can also run single-robot offline subsets
+(such as ``tests/unit_tests/robots/<name>``) standalone.
 
-Install ``infra-unit_cpu`` (which includes CPU PyTorch required by model-server unit tests) and run pytest:
+Install the ``rpent`` launcher once with ``uv tool install ./cli`` if needed (see :doc:`../get_started/installation`), then install the unit-test environment with ``--infra unit_cpu`` (which includes CPU PyTorch required by model-server unit tests) and run pytest:
 
 .. code-block:: bash
 
-   ./rpent-install.sh install infra-unit_cpu --venv .venv-unit-cpu
+   rpent install --infra unit_cpu --venv .venv-unit-cpu
    .venv-unit-cpu/bin/python -m pytest tests/unit_tests -v
    # Replace <name> with a robot directory under robots/ (for example: libero, robocasa).
    .venv-unit-cpu/bin/python -m pytest tests/unit_tests/robots/<name> -v
@@ -52,15 +52,15 @@ When a suite fails, inspect ``/path/to/new-output-dir`` for the per-suite JUnit 
 
 To debug a single suite or case inside an existing virtual environment, install
 the target robot together with ``infra-dev`` (for example,
-``./rpent-install.sh install robot-libero infra-dev --venv .venv-libero-dev``).
+``rpent install --robot libero --infra dev --venv .venv-libero-dev``).
 Then set the GPU and EGL variables (plus ``RPENT_SHARED_ROOT`` if assets live
-outside ``/mnt/public/rpent_shared``) and filter with ``pytest -k`` (such as
+outside ``/mnt/public/rpent_shared``) and filter with ``.venv-libero-dev/bin/python -m pytest -k`` (such as
 ``pi05`` or ``rldx``):
 
 .. code-block:: bash
 
    CUDA_VISIBLE_DEVICES=0 MUJOCO_GL=egl PYOPENGL_PLATFORM=egl \
-     RPENT_E2E_SUITE=<target> pytest tests/e2e_tests/test_suites.py -v -k <expression>
+     RPENT_E2E_SUITE=<target> .venv-libero-dev/bin/python -m pytest tests/e2e_tests/test_suites.py -v -k <expression>
 
 Tests Required for a New Robot or Model
 ---------------------------------------
@@ -112,8 +112,8 @@ Reference Details
 
    .. code-block:: bash
 
-      ./rpent-install.sh list
-      ./rpent-install.sh check --all
+      rpent list
+      rpent check --all
 
    ``check`` computes each component's dependency set without downloading
    packages, verifying Python ranges, exact-pin conflicts, and mutual-exclusion
@@ -173,8 +173,10 @@ Reference Details
 .. dropdown:: Simulator CI Selection and Scheduling Internals
 
    GitHub runs CPU unit tests on every push and pull request, reporting line
-   coverage in the test logs. **Simulator CI** validates installation and GPU
-   suites under the following rules:
+   coverage in the test logs, and runs the **Docs** gate
+   (``.github/workflows/docs.yml``) to build both EN and ZH Sphinx trees with
+   warnings as errors and check all pages with ``--all-lines``. **Simulator CI**
+   validates installation and GPU suites under the following rules:
 
    - **Trigger and approval**: Simulator CI first determines which install and
      GPU eval jobs the changed files affect (using the base branch's

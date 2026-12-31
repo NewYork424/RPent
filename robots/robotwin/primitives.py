@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import nullcontext
+from functools import partial
 from typing import Annotated, Any, Literal
 
 import numpy as np
@@ -29,21 +30,15 @@ from components.sim.robotwin.contracts import ROBOTWIN_CAMERA_NAMES
 from components.sim.robotwin.wam_client import RoboTwinWAMClient
 from robots.robotwin.env_client import RoboTwinEnvClient
 from rpent.session.env_capture import CapturingEnvClient
+from rpent.spatial.orientation import quat_multiply_wxyz
 from rpent.tools import ToolResult, tool
+from rpent.tools.dual_arm_qpos import apply_qpos_update, normalize_qpos_updates
+from rpent.tools.motion import planned_move_to
 
 
-def _qmult(left: np.ndarray, right: np.ndarray) -> np.ndarray:
-    w1, x1, y1, z1 = left
-    w2, x2, y2, z2 = right
-    return np.asarray(
-        [
-            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-        ],
-        dtype=np.float64,
-    )
+def _validate_qpos_gripper(value: float) -> None:
+    if not np.isfinite(value):
+        raise ValueError("gripper must be finite")
 
 
 class RoboTwinPrimitives:
@@ -142,33 +137,6 @@ class RoboTwinPrimitives:
             "task_language": self.env.get_task_language(),
         }
 
-    @staticmethod
-    def _validate_qpos_updates_request(updates: Any) -> list[dict[str, Any]]:
-        if not isinstance(updates, list) or not updates:
-            raise ValueError("qpos updates must contain at least one update")
-        normalized = []
-        for update in updates:
-            if not isinstance(update, dict):
-                raise TypeError("qpos update must be a mapping")
-            arm = update.get("arm")
-            if arm not in ("left", "right"):
-                raise ValueError("arm must be 'left' or 'right'")
-            if update.get("arm_qpos") is None and update.get("gripper") is None:
-                raise ValueError("qpos update must set arm_qpos and/or gripper")
-            item: dict[str, Any] = {"arm": arm}
-            if update.get("arm_qpos") is not None:
-                arm_qpos = np.asarray(update["arm_qpos"], dtype=np.float64)
-                if arm_qpos.shape != (6,) or not np.isfinite(arm_qpos).all():
-                    raise ValueError("arm_qpos must be finite and have shape (6,)")
-                item["arm_qpos"] = arm_qpos
-            if update.get("gripper") is not None:
-                gripper = float(update["gripper"])
-                if not np.isfinite(gripper):
-                    raise ValueError("gripper must be finite")
-                item["gripper"] = gripper
-            normalized.append(item)
-        return normalized
-
     def apply_qpos_updates(
         self,
         updates: list[dict[str, Any]],
@@ -176,27 +144,27 @@ class RoboTwinPrimitives:
         """Compose qpos waypoint actions from the latest robot state."""
         if self.env.terminated or self.env.truncated:
             raise RuntimeError("RoboTwin common episode is terminal; reset is required")
-        updates = self._validate_qpos_updates_request(updates)
+        validated = normalize_qpos_updates(
+            updates, validate_gripper=_validate_qpos_gripper
+        )
         executed = 0
         episode_status: dict[str, Any] | None = None
-        for update in updates:
+        for update in validated:
+            self._check_cancelled()
             state = self.env.last_info["robot_state"]
             qpos_target14 = np.asarray(state.get("qpos_target14"), dtype=np.float64)
             if qpos_target14.shape != (14,) or not np.isfinite(qpos_target14).all():
                 raise ValueError(
-                    "RoboTwin robot_state.qpos_target14 must be finite and have "
-                    "shape (14,)"
+                    "RoboTwin robot_state.qpos_target14 must be finite and have shape (14,)"
                 )
             action = qpos_target14.copy()
-            offset = 0 if update["arm"] == "left" else 7
-            if "arm_qpos" in update:
-                action[offset : offset + 6] = update["arm_qpos"]
-            if "gripper" in update:
-                action[offset + 6] = update["gripper"]
+            apply_qpos_update(action, update)
             obs, _, _, _, info = self.env.step(action, action_type="qpos")
+            count = int(info.get("executed_actions", 0))
+            executed += count
+            self.native_actions += count
             if self._recording and isinstance(obs, dict) and "main_images" in obs:
                 self.record_frame(obs["main_images"])
-            executed += int(info.get("executed_actions", 0))
             episode_status = info["episode_status"]
             if self.env.terminated or self.env.truncated:
                 break
@@ -204,7 +172,7 @@ class RoboTwinPrimitives:
             raise RuntimeError("RoboTwin qpos composition executed no updates")
         return {
             "action_type": "qpos",
-            "requested_actions": len(updates),
+            "requested_actions": len(validated),
             "executed_actions": executed,
             "episode_status": episode_status,
         }
@@ -354,6 +322,31 @@ class RoboTwinPrimitives:
             }
         )
 
+    def _read_pose(self, arm: Literal["left", "right"]) -> np.ndarray:
+        return np.asarray(
+            self.env.last_info["robot_state"][f"{arm}_eef_pose"], dtype=np.float64
+        )
+
+    def _execute_path(
+        self,
+        waypoints: np.ndarray,
+        *,
+        arm: Literal["left", "right"],
+        gripper: float | None,
+    ) -> tuple[ToolResult, bool]:
+        execution = self.apply_qpos_updates(
+            [{"arm": arm, "arm_qpos": q, "gripper": gripper} for q in waypoints]
+        )
+        execution.update(
+            self._completion(
+                requested=len(waypoints),
+                executed=execution["executed_actions"],
+                status=execution["episode_status"],
+            ),
+            success=True,
+        )
+        return ToolResult(data=execution), self.env.terminated or self.env.truncated
+
     @tool
     def move_to(
         self,
@@ -365,60 +358,23 @@ class RoboTwinPrimitives:
         substeps: Annotated[int, Field(ge=0, json_schema_extra={"default": 25})] = 25,
     ) -> ToolResult:
         """Plan and move one arm to a world-frame xyz and wxyz orientation. The native planner returns qpos waypoints executed with fresh state."""
-        if int(substeps) < 0:
-            raise ValueError("substeps must be non-negative")
-        self._check_cancelled()
-        state = self.env.last_info["robot_state"]
-        if quat is None:
-            key = "left_eef_pose" if arm == "left" else "right_eef_pose"
-            quat = np.asarray(state[key], dtype=np.float64)[3:].tolist()
-        target = np.asarray([*xyz, *quat], dtype=np.float64)
-        planned = self.env.plan_arm_path(arm, target)
-        self._check_cancelled()
-        if planned["status"] != "Success" or planned.get("position") is None:
-            return ToolResult(
-                data={
-                    "completed": False,
-                    "requested_steps": 0,
-                    "executed_steps": 0,
-                    "stop_reason": "plan_failed",
-                    "success": False,
-                    "plan_status": planned["status"],
-                    "hint": "target may be unreachable or in collision",
-                }
-            )
-        path = np.asarray(planned["position"], dtype=np.float64)
-        if substeps == 1:
-            path = path[-1:]
-        elif substeps >= 2 and len(path) > substeps:
-            indices = np.linspace(0, len(path) - 1, substeps).astype(int)
-            path = path[indices]
-        updates = [
-            {"arm": arm, "arm_qpos": waypoint, "gripper": gripper} for waypoint in path
-        ]
-        execution = self.apply_qpos_updates(updates)
-        executed = int(execution.get("executed_actions", 0))
-        self.native_actions += executed
-        self._check_cancelled()
-        status = execution["episode_status"]
-        final = self.env.last_info["robot_state"]
-        key = "left_eef_pose" if arm == "left" else "right_eef_pose"
-        final_pose = np.asarray(final[key], dtype=np.float64)
-        return ToolResult(
-            data={
-                **execution,
-                **self._completion(
-                    requested=len(updates), executed=executed, status=status
-                ),
-                "success": True,
-                "plan_status": planned["status"],
-                "waypoints": len(path),
-                "final_eef_xyz": final_pose[:3].tolist(),
-                "final_dist_m": float(
-                    np.linalg.norm(final_pose[:3] - np.asarray(xyz, dtype=np.float64))
-                ),
-            }
+        if arm not in ("left", "right"):
+            raise ValueError(f"arm must be 'left' or 'right', got {arm!r}")
+
+        result = planned_move_to(
+            xyz,
+            quat,
+            substeps=substeps,
+            read_pose=partial(self._read_pose, arm),
+            plan_path=partial(self.env.plan_arm_path, arm),
+            execute_path=partial(self._execute_path, arm=arm, gripper=gripper),
+            check_cancelled=self._check_cancelled,
         )
+        if result.data["move_status"] == "plan_failed":
+            result.data["hint"] = "target may be unreachable or in collision"
+        if "feedback_error" in result.data:
+            result.data.update(final_eef_xyz=None, final_dist_m=None)
+        return result
 
     @tool
     def rotate_wrist(
@@ -438,7 +394,7 @@ class RoboTwinPrimitives:
         result = self.move_to(
             arm=arm,
             xyz=pose[:3].tolist(),
-            quat=_qmult(world_z, pose[3:]).tolist(),
+            quat=quat_multiply_wxyz(world_z, pose[3:]).tolist(),
             gripper=gripper,
             substeps=substeps,
         )
@@ -468,7 +424,6 @@ class RoboTwinPrimitives:
         updates = [{"arm": arm, "gripper": float(value)} for value in values]
         execution = self.apply_qpos_updates(updates)
         executed = int(execution.get("executed_actions", 0))
-        self.native_actions += executed
         self._check_cancelled()
         status = execution["episode_status"]
         now = self.env.last_info["robot_state"]

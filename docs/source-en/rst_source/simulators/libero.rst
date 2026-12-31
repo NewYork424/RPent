@@ -98,9 +98,9 @@ Installation and Resources
 
 For a first LIBERO-PRO run, complete the installation, asset downloads, and model setup in :doc:`../get_started/quickstart`. Continue here to select tasks and reproduce experiments.
 
-``robot-libero`` installs the standard LIBERO and LIBERO-PRO packages together.
-For LIBERO-plus (which requires ``robosuite<1.5``), install ``robot-libero_plus``
-in its own virtual environment. Choose the variant at runtime with
+``--robot libero`` installs the standard LIBERO and LIBERO-PRO packages together.
+For LIBERO-plus (which requires ``robosuite<1.5``), install a separate virtual
+environment with ``--robot libero_plus``. Choose the variant at runtime with
 ``--libero-type`` and download the matching assets:
 
 .. list-table::
@@ -110,13 +110,13 @@ in its own virtual environment. Choose the variant at runtime with
      - Install
      - Assets
    * - ``standard``
-     - ``./rpent-install.sh install robot-libero --venv .venv-libero``
+     - ``rpent install --robot libero --venv .venv-libero``
      - ``libero-download-assets --skip-existing``
    * - ``pro``
-     - ``./rpent-install.sh install robot-libero --venv .venv-libero``
+     - ``rpent install --robot libero --venv .venv-libero``
      - ``liberopro-download-assets --skip-existing``
    * - ``plus``
-     - ``./rpent-install.sh install robot-libero_plus --venv .venv-libero-plus``
+     - ``rpent install --robot libero_plus --venv .venv-libero-plus``
      - ``liberoplus-download-assets --skip-existing``
 
 Each environment includes Pi0.5 (``rpent-openpi``), SAM3, and the RLinf runtime
@@ -211,7 +211,7 @@ and SAM3 setup above. Pi0.5 weights are not needed for WAM. With Cosmos on port 
      --planner api --model <planner-model>
 
 Fast-WAM uses ``--am-backend fast-wam`` and its worker endpoint. For LIBERO-Pro,
-select a Pro suite and ``--libero-type pro`` in the ``robot-libero`` environment. WAM excludes
+select a Pro suite and ``--libero-type pro`` in the ``--robot libero`` environment. WAM excludes
 LIBERO-Plus, Flash and exploration. WAM uses a required local memory manager
 and file tools, with a backend-specific directory that may be empty.
 Use ``--memory-dir`` to select a compatible local corpus; HF memory is unsupported.
@@ -334,22 +334,18 @@ What Runs Where
 LIBERO separates simulation and model inference into services. The toolkit
 uses their clients to execute the planner's requests.
 
-- **env_server** (``components/sim/libero/env_server.py``) — owns the LIBERO
-  MuJoCo env and EGL rendering. Exposes ``reset``, ``step``,
-  ``chunk_step``, ``render_camera``, ``get_camera_meta``, … over an RPC
-  transport (HTTP by default; socket via ``--transport socket``).
-- **vla_server** (``components/models/openpi/server.py``) — owns the Pi0.5
-  weights. Exposes ``predict`` over the same RPC transport (HTTP or
-  socket).
-- **sam3_server** (``components/models/sam3/server.py``) — loads SAM 3.0 and
-  segments a target region from a text description or one pixel on the target
-  object. If the model produces multiple candidates, it selects the one with
-  the highest model score and returns its mask as a compressed PNG through the
-  same RPC transports (HTTP or socket).
-- **toolkit** (``robots/libero/toolkit.py``) — defines the tools the
-  LLM can call: ``pi0_pick`` (fed to Pi0.5), ``move_to``,
-  ``rotate_wrist``, ``back_project``, ``view_env_state``,
-  ``finish``, …
+- **Environment service** — runs the LIBERO MuJoCo simulator and EGL
+  rendering, handling resets, stepped actions, camera rendering, and camera
+  metadata over RPC (HTTP by default; socket via ``--transport socket``).
+- **VLA service** — holds the Pi0.5 weights and serves action predictions over
+  the same RPC transport (HTTP or socket).
+- **SAM3 service** — loads SAM 3.0 and segments a target region from a text
+  description or one pixel on the target object. If the model produces multiple
+  candidates, it selects the one with the highest model score and returns its
+  mask as a compressed PNG over HTTP or socket.
+- **LIBERO toolkit** — exposes the tools the planner can call: ``pi0_pick``
+  (routed to Pi0.5), ``move_to``, ``rotate_wrist``, ``back_project``,
+  ``view_env_state``, ``finish``, …
 
 Tools the Planner Can Call
 --------------------------
@@ -361,14 +357,17 @@ LIBERO tools fall into two groups: physical action tools and read-only tools.
 - ``pi0_pick(prompt, ...)`` — use Pi0.5 to execute a closed-loop grasp.
 - ``pi0_doubled(prompt, ...)`` — use Pi0.5 for a non-pick contact action.
 - ``move_to(xyz, ...)`` — move the end effector to a world-frame position.
-- ``move_pose(xyz, target_pitch=..., target_yaw=..., ...)`` — move position
-  and orientation together.
+- ``move_pose(xyz=None, ...)`` — move position and orientation together using
+  pitch/yaw or an xyzw quaternion. Omit ``xyz`` to rotate in place.
+- ``move_delta(dxyz=None, ...)`` — translate, rotate, or do both in world
+  coordinates relative to the pose at execution start.
 - ``rotate_wrist(target_yaw=... / delta_yaw=..., ...)`` — rotate wrist yaw
   to an absolute target or by a relative amount.
 - ``rotate_pitch(target_pitch=... / delta_pitch=..., ...)`` — tilt the
   gripper to an absolute pitch or by a relative amount.
 - ``set_gripper(gripper=..., steps=...)`` — hold the pose and drive the
-  gripper for a fixed number of steps.
+  gripper. The result reports the requested step count in ``steps`` and
+  the actual count in ``steps_used``.
 - ``release(...)`` — open the gripper.
 
 Physical action tools advance the environment and record new state and images.
@@ -395,13 +394,13 @@ See :doc:`../guides/dashboard` to monitor runs, submit tasks, and stop a session
 Bringing Your Own VLA
 ---------------------
 
-If you have a LIBERO-compatible VLA that is not Pi0.5, swap the model
-client without touching the robot by:
+To use a LIBERO-compatible VLA other than Pi0.5 without modifying the LIBERO
+environment:
 
-1. Writing a new ``vla_server.py`` that exposes the same ``predict``
-   RPC contract (over HTTP or socket).
-2. Pointing at it with ``--am-endpoint [protocol://]host:port``.
-3. Optionally updating ``robots/libero/toolkit.py`` if the tool
-   surface (e.g. ``pi0_pick`` → ``mymodel_pick``) needs to change.
+1. Implement a VLA server matching RPent's ``predict`` RPC contract (over HTTP
+   or socket).
+2. Point RPent at it with ``--am-endpoint [protocol://]host:port``.
+3. Update the robot's toolkit only if the tool surface (for example,
+   ``pi0_pick`` → ``mymodel_pick``) needs to change.
 
-See :doc:`../development/add_primitive` for the full walkthrough.
+See :doc:`../development/add_action_model` and :doc:`../development/add_primitive` for the full walkthrough.

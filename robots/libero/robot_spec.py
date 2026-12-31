@@ -114,6 +114,7 @@ def _resolve_dashboard(args: argparse.Namespace) -> DashboardSpec:
             "rotate_wrist",
             "rotate_pitch",
             "move_pose",
+            "move_delta",
         ),
     }
 
@@ -616,7 +617,7 @@ def _molmo_clients(args: argparse.Namespace, rpc: RpcClient) -> dict[str, Any]:
     if getattr(args, "planner", None) == "flash":
         clients["molmo_client"] = MolmoClient(rpc)
     if getattr(args, "geometry", False):
-        from components.tools.rgbd.geometry.local_point_agent import LocalPointAgent
+        from components.tools.geometry.local_point_agent import LocalPointAgent
 
         clients["geometry_grounder"] = LocalPointAgent(
             MolmoClient(rpc, point_mode="native")

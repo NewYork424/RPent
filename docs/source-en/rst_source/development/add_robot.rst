@@ -49,7 +49,7 @@ Entry Point and Component Manifest
 ----------------------------------
 
 A robot is a component: a directory under ``robots/`` plus a ``component.toml``
-that tells ``rpent-install`` how to install it. For a new robot named
+that tells ``rpent install`` how to install it. For a new robot named
 ``myrobot``, use this directory layout:
 
 .. code-block:: text
@@ -67,7 +67,7 @@ that tells ``rpent-install`` how to install it. For a new robot named
        component.toml          # name = "sim-mysim", simulator dependencies
        env_server.py           # server-side facade + RPC server (§1)
 
-``robots/myrobot/component.toml`` declares what ``rpent-install`` reads:
+``robots/myrobot/component.toml`` declares what ``rpent install`` reads:
 
 .. code-block:: toml
 
@@ -101,7 +101,7 @@ field. The supported manifest fields are listed below:
      - Must be ``robot-<dir>`` so the prefix identifies the component kind and
        its directory location.
    * - ``probe``
-     - Importable package checked by ``rpent-install install`` and ``doctor``
+     - Importable package checked by ``rpent install`` and ``rpent doctor``
        along with ``robot_spec`` and ``env_client`` to verify that runtime
        dependencies are present.
    * - ``planner``
@@ -110,7 +110,7 @@ field. The supported manifest fields are listed below:
        simulator or model services that run without the planner stack.
    * - ``python``
      - Supported Python version range (for example ``">=3.10,<3.13"``);
-       ``rpent-install`` selects the newest minor accepted by all components in
+       ``rpent install`` selects the newest minor accepted by all components in
        the environment.
    * - ``requires``
      - Other components installed into the same environment (typically the
@@ -123,10 +123,15 @@ field. The supported manifest fields are listed below:
        One of the two must declare the other in ``requires`` so both are
        installed together. Toolkits and model services share a contract rather
        than importing each other.
+   * - ``external_runtime``
+     - Set ``external_runtime = true`` on ``model-*`` components that install
+       only the RPent RPC adapter with empty ``dependencies`` and expect the
+       model server to run in a separate environment. ``rpent list``
+       tags these components with ``[external runtime]``.
 
 ``__init__.py`` is the package entry point and must stay lazy. Importing
 ``robots.<name>`` during CLI argument parsing (``rpent --robot <name> --help``),
-component probing (``rpent-install doctor``), or layout checks must not eagerly
+component probing (``rpent doctor``), or layout checks must not eagerly
 pull in optional simulator or model packages. Export the factories through
 ``__getattr__``:
 
@@ -412,6 +417,14 @@ Variables merge in three steps (later keys override earlier ones):
 
 Undefined placeholders raise ``KeyError`` instead of rendering an empty string.
 
+When ``policy_mode == "code"``, RPent always reuses ``PromptBundle.code_system``
+as the ``Robot operating knowledge`` section. Only the outer base prompt changes
+with ``--context-strategy``: ``default`` (where the planner manages its own
+conversation history) uses the standard Code as Policy base prompt, while
+``reconstructed_history`` (where RPent rebuilds each turn's prompt from
+structured execution history) uses the stateless base prompt (see
+:ref:`code-as-policy-stateless`).
+
 .. dropdown:: Shared Workflow Sections and Keyword Arguments
 
    ``rpent/prompt/workflow.py`` defines seven sections in order, each paired
@@ -515,6 +528,180 @@ filenames rather than maintaining a parallel observation index.
 ``runtime_kwargs`` (forwarded from ``robot_spec.py:get_toolkit``) is the dict
 the toolkit passes verbatim to your primitives' ``__init__`` — typically
 ``{"env": MyEnvClient(...), "model": VLAClient(...), ...}``.
+
+.. _add-robot-move-to:
+
+Shared Motion Controllers (Optional)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The controllers in ``rpent/tools/motion/`` validate targets and check whether
+the arm or gripper reached them. Your robot's ``move_to`` tool reports the
+outcome in ``ToolResult.data`` under ``reached`` and ``move_status``.
+
+Use ``servo_move_to`` for closed-loop Cartesian servoing and
+``planned_move_to`` for joint-space motion planning. For closed-loop continuous
+gripper control, use ``servo_gripper`` from ``rpent.tools.motion`` with
+explicit caller-unit tolerances (``opening_tol`` and optional
+``settle_steps``/``settle_opening``).
+
+.. dropdown:: Implement and test ``move_to``
+
+   1. In your robot's ``move_to`` method, call the controller with the
+      callbacks it needs. Use ``functools.partial`` for values that stay fixed
+      during a move, such as the selected arm or gripper command. Callbacks
+      that need robot state should read the latest observation when called.
+
+      **Closed-loop servoing**
+
+      Pass the world-frame target ``xyz``, step limit ``max_steps`` and
+      position tolerance ``pos_tol`` to ``servo_move_to``. Use meters for
+      both ``xyz`` and ``pos_tol``.
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 38 62
+
+         * - Callback
+           - Contract
+         * - ``read_position()``
+           - Return the end effector's world position ``[x, y, z]`` in meters.
+         * - ``step_towards(error, yaw_error)``
+           - Compute and execute one action from the position and optional
+             yaw errors. Handle step clipping, frame transforms, cancellation
+             checks and ``env.step`` here.
+         * - ``is_done()`` (optional)
+           - Return ``True`` if the episode has ended.
+         * - ``read_yaw_error()`` (optional)
+           - Return the signed yaw error in radians or ``None`` if yaw is
+             undefined.
+
+      For full pose control, replace ``read_position`` and ``read_yaw_error``
+      with ``read_pose``. Return the current position and 3×3 rotation matrix
+      as a pair from a single observation. Pass the target position and
+      rotation matrix to ``servo_move_to`` as ``xyz`` and ``rotation``.
+      Set either target to ``None`` to hold that component at its initial value.
+
+      ``step_towards`` receives the position error and a rotation vector, both
+      in the same frame as the pose returned by ``read_pose()``.
+      The vector's length is the angular error in radians. The orientation
+      tolerance ``rot_tol`` defaults to 0.02 radians.
+
+      To check for settling or stalls, import ``ServoConvergence`` from
+      ``rpent.tools.motion`` and pass an instance as ``convergence``.
+      You can reuse the same configuration across moves.
+
+      This example controls position only. Define the callbacks as methods
+      of your primitives class.
+      For working implementations, see
+      ``robots/libero/tools.py`` and ``robots/robocasa/primitives.py``.
+
+      .. code-block:: python
+
+         from rpent.tools import ToolResult, tool
+         from rpent.tools.motion import servo_move_to
+
+         class MyRobotPrimitives:
+             @tool
+             def move_to(
+                 self,
+                 xyz: list[float],
+                 *,
+                 max_steps: int = 80,
+                 tol: float = 0.012,
+             ) -> ToolResult:
+                 """Move the end effector to a world-frame XYZ target in meters."""
+                 outcome = servo_move_to(
+                     xyz,
+                     read_position=self._read_position,
+                     step_towards=self._step_towards,
+                     max_steps=max_steps,
+                     pos_tol=tol,
+                     is_done=self._episode_ended,
+                 )
+                 return ToolResult(
+                     data={
+                         "reached": outcome.reached,
+                         "move_status": outcome.status,
+                         "steps_used": outcome.steps_used,
+                         "final_dist_m": outcome.position_error_m,
+                     }
+                 )
+
+      **Motion planning**
+
+      Call ``planned_move_to`` with the world-frame target ``xyz`` in meters
+      and orientation ``quat`` in ``[qw, qx, qy, qz]`` order. Pass ``None``
+      for ``quat`` to keep the current orientation.
+
+      The required keyword argument ``substeps`` limits the number of
+      waypoints passed to ``execute_path``. Set it to ``0`` to keep the full path.
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 38 62
+
+         * - Callback
+           - Contract
+         * - ``read_pose()``
+           - Return the end effector's world pose as a NumPy array
+             ``[x, y, z, qw, qx, qy, qz]``.
+         * - ``plan_path(target_pose)``
+           - Return a dictionary with ``status``. If ``status`` is
+             ``"Success"``, include ``position``, an ``[N, D]`` array
+             of N waypoints with D joint positions each.
+         * - ``execute_path(waypoints)``
+           - Execute the sampled path and return ``(ToolResult, episode_ended)``.
+             Set ``ToolResult.data["completed"]`` to indicate whether the
+             entire path ran.
+         * - ``check_cancelled()``
+           - Raise if cancellation was requested. The controller calls this
+             before and after planning.
+
+      The controller adds the planning status, sampled waypoint count
+      (``waypoints``), final pose errors, ``reached`` and ``move_status`` to the
+      ``ToolResult`` returned by ``execute_path``. The controller keeps this
+      result even if a cancellation arrives later.
+
+      The position tolerance ``pos_tol`` defaults to 0.02 m and the
+      orientation tolerance ``rot_tol`` to 0.1 rad. Both must be finite and
+      positive. The controller sets ``reached`` to ``True`` only if the
+      entire path ran and both final errors are within tolerance.
+      See ``robots/robotwin/primitives.py`` and ``robots/robodojo/primitives.py``.
+
+   2. Add offline unit tests under ``tests/unit_tests/robots/<name>/`` for
+      arrival, episode termination and cancellation through ``move_to``.
+      For servoing, test the step limit and any settling or stall checks.
+      For planning, test the waypoint limit.
+      See ``tests/unit_tests/robots/robocasa/test_move_to_contracts.py`` and
+      ``tests/unit_tests/robots/robotwin/test_robotwin_toolkit_contracts.py``.
+
+Shared Spatial Helpers (Optional)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``rpent.spatial.orientation`` for quaternions, rotation vectors and yaw.
+For pose conversions in ``rpent.spatial.transforms``, pass the robot's
+quaternion order as ``quat_order="wxyz"`` or ``quat_order="xyzw"``.
+
+To compute world coordinates for each pixel, pass the depth map in meters,
+camera intrinsics and camera-to-world matrix to
+``rpent.spatial.projection.world_from_depth``. Set ``camera_axes`` to
+``"opencv"`` or ``"opengl"`` to match the camera axes used by the matrix.
+
+Shared Exploration Budget and Video Recording (Optional)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``AttemptBudget`` from ``rpent.tools.exploration`` to track exploration
+attempts in a session, and pair it with ``exploration_finish_refusal`` and
+``exploration_reset_refusal`` for standard exploration ``finish`` and ``reset``
+guards. Pass ``initial_attempt=0`` or ``initial_session_attempt=0`` when the
+first attempt starts after an explicit reset.
+
+Use ``EpisodeVideoRecorder`` from ``rpent.session.video`` to save per-action
+Dashboard clips and ``episode.mp4``. Your primitives class must expose
+``start_recording``, ``recorded_frame_count``, ``frame_slice``, and
+``stop_recording``. On the recorder, call ``start`` after initializing
+primitives, ``take_clip_start`` before and ``save_action_clip`` after each
+step's state capture, and ``save_episode_video`` in ``close``.
 
 Customizing External MCP Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -701,12 +888,18 @@ Register the callback as ``RobotSpec(..., finalize_run=_finalize_run)``. Keep
 benchmark manifests, robot-specific runtime fields, and aggregation logic in
 the robot package.
 
-Add PyRUA Support (Optional)
-----------------------------
+Add Code as Policy Support (Optional)
+-------------------------------------
 
-The robot's existing tools work with ``--policy-mode code``. Set
-``PromptBundle.code_system`` to give the planner robot-specific instructions
-in PyRUA Mode.
+Existing robot tools work in ``--policy-mode code`` without changes, whether the
+planner manages its own conversation history (``--context-strategy default``) or
+RPent rebuilds each turn's prompt from structured execution history
+(``--context-strategy reconstructed_history``). Set ``PromptBundle.code_system``
+(see :ref:`add-robot-prompts`) to provide robot-specific operating knowledge.
+
+When robot hooks (such as ``_parse_config`` or ``_init_runtime``) need to check
+whether a run uses Code as Policy mode, compare ``policy_mode == "code"`` (see
+``robots/libero/robot_spec.py`` and ``robots/robocasa/robot_spec.py``).
 
 Separately, add support for ``--no-am`` if the robot can execute control
 commands and return observations without an action model.
@@ -738,7 +931,7 @@ commands and return observations without an action model.
        def vla_act(self, instruction: str) -> ToolResult:
            ...
 
-Follow :doc:`../guides/pyrua` to run with ``--policy-mode code --no-am``.
+Follow :doc:`../guides/code_as_policy` to run with ``--policy-mode code --no-am``.
 Verify that RPent skips model startup and that native controls and
 observations work. See ``robots/libero/robot_spec.py``,
 ``robots/libero/toolkit.py``, and ``robots/robodojo/robot_spec.py`` for examples.

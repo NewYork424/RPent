@@ -95,7 +95,7 @@ LIBERO
 
 首次使用 LIBERO-PRO，请先完成 :doc:`../get_started/quickstart` 的安装、资源下载和模型配置。本页用于选择更多任务与复现实验。
 
-``robot-libero`` 同时安装 standard LIBERO 与 LIBERO-PRO；LIBERO-plus 需要 ``robosuite<1.5``，请安装独立环境 ``robot-libero_plus``。运行时用 ``--libero-type`` 选择版本，并下载对应资源：
+``--robot libero`` 同时安装 standard LIBERO 与 LIBERO-PRO；LIBERO-plus 需要 ``robosuite<1.5``，请用 ``--robot libero_plus`` 安装独立环境。运行时用 ``--libero-type`` 选择版本，并下载对应资源：
 
 .. list-table::
    :header-rows: 1
@@ -104,13 +104,13 @@ LIBERO
      - 安装命令
      - 资源下载
    * - ``standard``
-     - ``./rpent-install.sh install robot-libero --venv .venv-libero``
+     - ``rpent install --robot libero --venv .venv-libero``
      - ``libero-download-assets --skip-existing``
    * - ``pro``
-     - ``./rpent-install.sh install robot-libero --venv .venv-libero``
+     - ``rpent install --robot libero --venv .venv-libero``
      - ``liberopro-download-assets --skip-existing``
    * - ``plus``
-     - ``./rpent-install.sh install robot-libero_plus --venv .venv-libero-plus``
+     - ``rpent install --robot libero_plus --venv .venv-libero-plus``
      - ``liberoplus-download-assets --skip-existing``
 
 上述环境均已包含 Pi0.5（``rpent-openpi``）、SAM3 与 RLinf 运行时（``infra-rlinf``）。模型权重需按下文单独下载。
@@ -194,7 +194,7 @@ WAM 评测
      --am-endpoint http://127.0.0.1:8116 --memory-profile local \
      --planner api --model <planner-model>
 
-Fast-WAM 使用 ``--am-backend fast-wam`` 及其 worker 地址。LIBERO-Pro 需在 ``robot-libero`` 环境中选择 Pro suite 并指定 ``--libero-type pro``。WAM 不支持 LIBERO-Plus、Flash 和探索。WAM 必须启用本地记忆管理器和文件工具，默认目录按后端区分，语料允许为空；可通过 ``--memory-dir`` 指定兼容的本地语料，目前不支持 HF 记忆。``wam_act(prompt=None, max_chunks=1)`` 替换 Pi0.5 工具，每次执行 1 至 4 个 chunk，每个 chunk 前重新获取观测。每个 chunk 的动作数由 worker 的 ``chunk_size`` 元数据声明。prompt 仅覆盖本次调用，chunk 预算不指定在 chunk 内的哪一步停止。
+Fast-WAM 使用 ``--am-backend fast-wam`` 及其 worker 地址。LIBERO-Pro 需在 ``--robot libero`` 环境中选择 Pro suite 并指定 ``--libero-type pro``。WAM 不支持 LIBERO-Plus、Flash 和探索。WAM 必须启用本地记忆管理器和文件工具，默认目录按后端区分，语料允许为空；可通过 ``--memory-dir`` 指定兼容的本地语料，目前不支持 HF 记忆。``wam_act(prompt=None, max_chunks=1)`` 替换 Pi0.5 工具，每次执行 1 至 4 个 chunk，每个 chunk 前重新获取观测。每个 chunk 的动作数由 worker 的 ``chunk_size`` 元数据声明。prompt 仅覆盖本次调用，chunk 预算不指定在 chunk 内的哪一步停止。
 
 查看结果
 ------------
@@ -283,10 +283,10 @@ Long 结果使用 `reproduce/libero <https://github.com/RLinf/RPent/tree/reprodu
 
 LIBERO 将仿真和模型推理分别放在独立服务器中运行，工具集通过对应客户端执行规划器的请求。
 
-- **env_server**\ （``components/sim/libero/env_server.py``）—— 负责运行 LIBERO 的 MuJoCo 环境并通过 EGL 渲染。它通过 RPC 传输（默认使用 HTTP；添加 ``--transport socket`` 后使用 pickle-framed socket）对外暴露 ``reset``、``step``、``chunk_step``、``render_camera``、``get_camera_meta`` 等接口。
-- **vla_server**\ （``components/models/openpi/server.py``）—— 持有 Pi0.5 权重，通过同一套 RPC 传输（HTTP 或 socket）暴露 ``predict``。
-- **sam3_server**\ （``components/models/sam3/server.py``）—— 加载 SAM 3.0，根据文字描述或目标物体上的一个像素点，分割出目标区域。如果模型给出多个候选结果，只保留评分最高的一个，并通过同一套 RPC 传输（HTTP 或 socket）返回压缩 PNG 格式的分割掩码（mask）。
-- **toolkit（工具集）**\ （``robots/libero/toolkit.py``）—— 定义 LLM 能调用的工具：``pi0_pick``\ （交给 Pi0.5）、``move_to``、``rotate_wrist``、``back_project``、``view_env_state``、``finish``…
+- **环境服务** —— 运行 LIBERO 的 MuJoCo 仿真与 EGL 渲染，通过 RPC（默认使用 HTTP；添加 ``--transport socket`` 后使用 socket）处理环境复位、动作执行、相机渲染和相机元数据查询。
+- **VLA 服务** —— 持有 Pi0.5 权重，通过同一套 RPC 传输（HTTP 或 socket）提供动作预测。
+- **SAM3 服务** —— 加载 SAM 3.0，根据文字描述或目标物体上的一个像素点分割出目标区域。如果模型给出多个候选结果，只保留评分最高的一个，并通过同一套 RPC 传输（HTTP 或 socket）返回压缩 PNG 格式的分割掩码（mask）。
+- **LIBERO 工具集** —— 提供规划器可调用的工具：``pi0_pick``\ （调用 Pi0.5）、``move_to``、``rotate_wrist``、``back_project``、``view_env_state``、``finish`` 等。
 
 规划器可调用的工具
 --------------------
@@ -298,10 +298,11 @@ LIBERO 工具分为物理动作工具和只读工具。
 - ``pi0_pick(prompt, ...)`` —— 调用 Pi0.5 执行闭环抓取。
 - ``pi0_doubled(prompt, ...)`` —— 调用 Pi0.5 执行非抓取类接触动作。
 - ``move_to(xyz, ...)`` —— 将末端执行器移动到世界坐标系中的目标位置。
-- ``move_pose(xyz, target_pitch=..., target_yaw=..., ...)`` —— 同时调整末端位置和姿态。
+- ``move_pose(xyz=None, ...)`` —— 同时调整位置和姿态，支持 pitch/yaw 或 xyzw 四元数；省略 ``xyz`` 可原地旋转。
+- ``move_delta(dxyz=None, ...)`` —— 以执行开始时的位姿为基准，在世界坐标系中平移、旋转，或同时完成两者。
 - ``rotate_wrist(target_yaw=... / delta_yaw=..., ...)`` —— 按绝对或相对 yaw 旋转腕部。
 - ``rotate_pitch(target_pitch=... / delta_pitch=..., ...)`` —— 按绝对或相对 pitch 倾斜夹爪。
-- ``set_gripper(gripper=..., steps=...)`` —— 保持末端姿态，并在指定步数内控制夹爪。
+- ``set_gripper(gripper=..., steps=...)`` —— 保持末端位姿并控制夹爪。返回结果中的 ``steps`` 是请求步数，``steps_used`` 是实际执行步数。
 - ``release(...)`` —— 打开夹爪。
 
 物理动作工具执行后会推进环境，并记录新的状态和图像。
@@ -324,10 +325,10 @@ Dashboard
 接入自定义 VLA
 ----------------
 
-如果你有一个与 LIBERO 兼容、但并非 Pi0.5 的 VLA，可以在不修改机器人实现的情况下替换 model client：
+如果要在不修改 LIBERO 环境的前提下使用非 Pi0.5 的 LIBERO 兼容 VLA：
 
-1. 写一个新的 ``vla_server.py``，暴露相同的 ``predict`` RPC 契约（HTTP 或 socket 均可）。
-2. 用 ``--am-endpoint [protocol://]host:port`` 指向它。
-3. 如果可用工具需要调整（比如将 ``pi0_pick`` 改成 ``mymodel_pick``），相应更新 ``robots/libero/toolkit.py``。
+1. 实现一个符合 RPent ``predict`` RPC 契约的 VLA 服务（HTTP 或 socket 均可）。
+2. 用 ``--am-endpoint [protocol://]host:port`` 指向该服务。
+3. 如需调整暴露给规划器的工具名（例如将 ``pi0_pick`` 改为 ``mymodel_pick``），再更新机器人工具集。
 
-完整流程见 :doc:`../development/add_primitive`。
+完整流程见 :doc:`../development/add_action_model` 和 :doc:`../development/add_primitive`。

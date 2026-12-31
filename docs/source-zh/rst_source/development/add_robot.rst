@@ -47,7 +47,7 @@ RPent 的整体进程划分、服务职责和通信方式见 :doc:`系统说明 
        component.toml          # name = "sim-mysim" 及仿真器依赖
        env_server.py           # 服务端 facade 与 RPC 服务（第 1 节）
 
-``robots/myrobot/component.toml`` 声明 ``rpent-install`` 读取的清单字段：
+``robots/myrobot/component.toml`` 声明 ``rpent install`` 读取的清单字段：
 
 .. code-block:: toml
 
@@ -75,19 +75,21 @@ RPent 的整体进程划分、服务职责和通信方式见 :doc:`系统说明 
    * - ``name``
      - 必须为 ``robot-<目录名>``，前缀决定组件类型与代码位置。
    * - ``probe``
-     - 可导入的包路径。``rpent-install install`` 与 ``doctor`` 会导入该包及其包含的入口模块（``robot_spec``、``env_client``），确认真实依赖已就绪。
+     - 可导入的包路径。``rpent install`` 与 ``rpent doctor`` 会导入该包及其包含的入口模块（``robot_spec``、``env_client``），确认真实依赖已就绪。
    * - ``planner``
      - 设为 ``true`` 时，在运行时层 ``rpent`` 之上额外安装 ``rpent[planner]``；仅提供模型服务或仿真器的组件可省略此字段。
    * - ``python``
-     - 支持的 Python 版本范围（例如 ``">=3.10,<3.13"``）；``rpent-install`` 会选择环境内所有组件共同支持的最新版本。
+     - 支持的 Python 版本范围（例如 ``">=3.10,<3.13"``）；``rpent install`` 会选择环境内所有组件共同支持的最新版本。
    * - ``requires``
      - 需安装到同一环境中的其他组件（通常是对应的仿真器、模型服务和工具）。
    * - ``dependencies``
      - 仅限本机器人独有的 Python 依赖；多个组件共用的依赖应放到 ``components/infra/`` 下的基础设施组件中。
    * - ``imports``
      - 只有本机器人直接复用另一个机器人的代码时填写对方名称，且两者之一须在 ``requires`` 中声明对方以确保一同安装。工具包与模型服务通过契约解耦，不互相 import。
+   * - ``external_runtime``
+     - 若 ``model-*`` 组件的 ``dependencies`` 为空、只安装 RPent RPC 适配层且模型服务端运行在独立环境中，须设为 ``true``；``rpent list`` 会将其标注为 ``[external runtime]``。
 
-``__init__.py`` 是包入口，不能在导入时加载重依赖。CLI 参数解析（``rpent --robot <name> --help``）、组件导入检查（``rpent-install doctor``）和布局检查导入 ``robots.<name>`` 时，不得提前拉起可选的仿真环境或模型依赖。通过 ``__getattr__`` 暴露工厂：
+``__init__.py`` 是包入口，不能在导入时加载重依赖。CLI 参数解析（``rpent --robot <name> --help``）、组件导入检查（``rpent doctor``）和布局检查导入 ``robots.<name>`` 时，不得提前拉起可选的仿真环境或模型依赖。通过 ``__getattr__`` 暴露工厂：
 
 .. code-block:: python
 
@@ -306,6 +308,8 @@ RPent 的整体进程划分、服务职责和通信方式见 :doc:`系统说明 
 
 模板中引用未定义的占位符会直接抛出 ``KeyError``，不会渲染为空字符串。
 
+在 ``policy_mode == "code"`` 下，RPent 始终复用 ``PromptBundle.code_system`` 作为 ``Robot operating knowledge`` 分节，仅外层基础提示词随 ``--context-strategy`` 切换：``default`` 模式（由规划器自行维护对话历史）使用常规 Code as Policy 基础提示词，``reconstructed_history`` 模式（由 RPent 每轮按结构化历史重建提示词，见 :ref:`code-as-policy-stateless`\ ）则使用无状态基础提示词。
+
 .. dropdown:: 共享工作流分节与关键字参数对照
 
    ``rpent/prompt/workflow.py`` 按固定顺序定义七个分节，与 ``system_prompt(...)`` 的七个关键字参数一一对应：
@@ -372,6 +376,119 @@ toolkit 模块通常包含四部分：
 - 重写 ``close()``，通过 ``EnvState`` 保存 agent 侧剩余工件（例如 ``state.save("episode.mp4", frames, step=None)``）。
 
 ``runtime_kwargs`` 由 ``robot_spec.py:get_toolkit`` 转发给 toolkit，再原样传入 primitives 的 ``__init__``。其中通常包含 ``{"env": MyEnvClient(...), "model": VLAClient(...), ...}``。
+
+.. _add-robot-move-to:
+
+共享运动控制器（可选）
+~~~~~~~~~~~~~~~~~~~~~~
+
+``rpent/tools/motion/`` 中的控制器校验输入参数并判断机械臂或夹爪是否到位。机器人的 ``move_to`` 工具通过 ``ToolResult.data`` 中的 ``reached`` 和 ``move_status`` 字段报告结果。
+
+闭环笛卡尔伺服使用 ``servo_move_to``，关节空间运动规划使用 ``planned_move_to``。闭环连续夹爪控制使用 ``rpent.tools.motion`` 中的 ``servo_gripper``，按机器人自身的开度单位显式传入 ``opening_tol``\ （以及可选的 ``settle_steps`` 和 ``settle_opening``）。
+
+.. dropdown:: 实现和测试 ``move_to``
+
+   1. 在机器人的 ``move_to`` 方法中调用对应的控制器，传入所需的回调函数。机械臂选择、夹爪指令等参数在一次移动中保持不变时，可用 ``functools.partial`` 预先绑定。需要机器人状态的回调应在调用时读取最新观测。
+
+      **闭环伺服**
+
+      调用 ``servo_move_to`` 时，传入世界坐标系下的目标位置 ``xyz``、最大步数 ``max_steps`` 和位置容差 ``pos_tol``。位置和容差均以米为单位。
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 38 62
+
+         * - 回调函数
+           - 说明
+         * - ``read_position()``
+           - 返回末端执行器在世界坐标系中的位置 ``[x, y, z]``，单位为米。
+         * - ``step_towards(error, yaw_error)``
+           - 根据位置误差和可选的偏航角误差执行一步动作。在这里裁剪步长、转换坐标系、检查取消请求并调用 ``env.step``。
+         * - ``is_done()``\ （可选）
+           - 回合已结束时返回 ``True``。
+         * - ``read_yaw_error()``\ （可选）
+           - 返回带符号的偏航角误差，单位为弧度。无法确定偏航角时返回 ``None``。
+
+      控制完整位姿时，用 ``read_pose`` 代替 ``read_position`` 和 ``read_yaw_error``。``read_pose()`` 从同一次观测中读取当前位置和 3×3 旋转矩阵，一并返回。调用 ``servo_move_to`` 时，用 ``xyz`` 指定目标位置，用 ``rotation`` 指定目标旋转矩阵。要保持初始位置或姿态，将对应参数设为 ``None``。
+
+      ``step_towards`` 接收位置误差和旋转向量。两者与 ``read_pose()`` 返回的位姿使用同一坐标系。旋转向量的长度表示角度误差，单位为弧度。姿态容差 ``rot_tol`` 默认为 0.02 弧度。
+
+      要判断末端执行器是否停稳或停滞，可从 ``rpent.tools.motion`` 导入 ``ServoConvergence``，通过 ``convergence`` 参数传入配置。多次移动可复用同一份配置。
+
+      以下示例仅控制位置。请在原语类中实现所需的回调方法。完整实现见 ``robots/libero/tools.py`` 和 ``robots/robocasa/primitives.py``。
+
+      .. code-block:: python
+
+         from rpent.tools import ToolResult, tool
+         from rpent.tools.motion import servo_move_to
+
+         class MyRobotPrimitives:
+             @tool
+             def move_to(
+                 self,
+                 xyz: list[float],
+                 *,
+                 max_steps: int = 80,
+                 tol: float = 0.012,
+             ) -> ToolResult:
+                 """Move the end effector to a world-frame XYZ target in meters."""
+                 outcome = servo_move_to(
+                     xyz,
+                     read_position=self._read_position,
+                     step_towards=self._step_towards,
+                     max_steps=max_steps,
+                     pos_tol=tol,
+                     is_done=self._episode_ended,
+                 )
+                 return ToolResult(
+                     data={
+                         "reached": outcome.reached,
+                         "move_status": outcome.status,
+                         "steps_used": outcome.steps_used,
+                         "final_dist_m": outcome.position_error_m,
+                     }
+                 )
+
+      **运动规划**
+
+      调用 ``planned_move_to`` 时，传入世界坐标系下的目标位置 ``xyz`` 和目标姿态 ``quat``。位置以米为单位，四元数按 ``[qw, qx, qy, qz]`` 排列。要保持当前姿态，将 ``quat`` 设为 ``None``。
+
+      必填的关键字参数 ``substeps`` 限制传给 ``execute_path`` 的路点数量，设为 ``0`` 时保留全部路点。
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 38 62
+
+         * - 回调函数
+           - 说明
+         * - ``read_pose()``
+           - 返回末端执行器在世界坐标系中的七维位姿，用 NumPy 数组 ``[x, y, z, qw, qx, qy, qz]`` 表示。
+         * - ``plan_path(target_pose)``
+           - 返回包含 ``status`` 的字典。规划成功时，``status`` 为 ``"Success"``，``position`` 是形状为 ``[N, D]`` 的数组。每行对应一个路点，记录 D 个关节的位置。
+         * - ``execute_path(waypoints)``
+           - 执行采样后的路径，返回 ``(ToolResult, episode_ended)``。用 ``ToolResult.data["completed"]`` 表示路径是否执行完毕。
+         * - ``check_cancelled()``
+           - 控制器在规划前后各调用一次。收到取消请求时抛出异常。
+
+      控制器在 ``execute_path`` 返回的 ``ToolResult`` 中补充规划状态、采样后的路点数（``waypoints``）、最终位姿误差、``reached`` 和 ``move_status``。即使随后收到取消请求，控制器也会保留这份结果。
+
+      位置容差 ``pos_tol`` 默认为 0.02 m，姿态容差 ``rot_tol`` 默认为 0.1 rad，两者都必须是有限正数。只有整条路径执行完毕，且最终位置和姿态误差均在各自的容差范围内，``reached`` 才为 ``True``。参考 ``robots/robotwin/primitives.py`` 和 ``robots/robodojo/primitives.py``。
+
+   2. 在 ``tests/unit_tests/robots/<name>/`` 下添加离线单元测试，覆盖 ``move_to`` 的到位判定、回合结束和取消操作。闭环伺服还需测试步数上限和已启用的停稳、停滞判定，运动规划还需测试路点数量上限。参考 ``tests/unit_tests/robots/robocasa/test_move_to_contracts.py`` 和 ``tests/unit_tests/robots/robotwin/test_robotwin_toolkit_contracts.py``。
+
+共享空间计算（可选）
+~~~~~~~~~~~~~~~~~~~~
+
+用 ``rpent.spatial.orientation`` 计算四元数、旋转向量和偏航角。用 ``rpent.spatial.transforms`` 转换位姿时，按机器人的四元数顺序指定 ``quat_order="wxyz"`` 或 ``quat_order="xyzw"``。
+
+用 ``rpent.spatial.projection.world_from_depth`` 计算每个像素的世界坐标。传入深度图（单位为米）、相机内参和相机到世界坐标系的变换矩阵。将 ``camera_axes`` 设为 ``"opencv"`` 或 ``"opengl"``，与矩阵采用的相机坐标轴约定一致。
+
+共享探索预算与视频录制（可选）
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+用 ``rpent.tools.exploration`` 中的 ``AttemptBudget`` 按会话统计探索尝试次数，配合 ``exploration_finish_refusal`` 和 ``exploration_reset_refusal`` 复用探索模式的 ``finish`` 与 ``reset`` 校验。如果显式重置后才开始首次尝试，传入 ``initial_attempt=0`` 或 ``initial_session_attempt=0``。
+
+用 ``rpent.session.video`` 中的 ``EpisodeVideoRecorder`` 保存 Dashboard 动作片段和 ``episode.mp4``。原语类需提供 ``start_recording``、``recorded_frame_count``、``frame_slice`` 和 ``stop_recording``。在 recorder 上，初始化原语后调用 ``start``，每步状态采集前后分别调用 ``take_clip_start`` 和 ``save_action_clip``，在 ``close`` 中调用 ``save_episode_video``。
 
 自定义外部 MCP 注册
 ~~~~~~~~~~~~~~~~~~~
@@ -489,10 +606,12 @@ endpoint（``--env-endpoint``、``--am-endpoint``，以及 LIBERO 的 ``--sam3-e
 
 用 ``RobotSpec(..., finalize_run=_finalize_run)`` 注册回调。评测清单、机器人专用字段和汇总逻辑都放在机器人的包里。
 
-接入 PyRUA（可选）
--------------------
+接入 Code as Policy（可选）
+---------------------------
 
-在原有运行命令中加上 ``--policy-mode code`` 即可通过 PyRUA 调用机器人已有的工具。设置 ``PromptBundle.code_system`` 可为规划器提供机器人专用提示词。
+机器人已有的工具无需改动即可在 ``--policy-mode code`` 下使用，无论是默认由规划器维护上下文的 ``--context-strategy default`` 模式，还是由 RPent 每轮按执行历史重建上下文的 ``--context-strategy reconstructed_history`` 模式。按 :ref:`add-robot-prompts` 中的规则设置 ``PromptBundle.code_system``\ ，即可提供机器人专用操作知识。
+
+机器人钩子（如 ``_parse_config`` 或 ``_init_runtime``）若需判断是否启用 Code as Policy 模式，请直接比较 ``policy_mode == "code"``\ （参考 ``robots/libero/robot_spec.py`` 与 ``robots/robocasa/robot_spec.py``）。
 
 机器人无需动作模型也能执行控制指令并返回观测时，可单独添加 ``--no-am`` 支持。
 
@@ -517,7 +636,7 @@ endpoint（``--env-endpoint``、``--am-endpoint``，以及 LIBERO 的 ``--sam3-e
        def vla_act(self, instruction: str) -> ToolResult:
            ...
 
-参照 :doc:`../guides/pyrua`\ ，用 ``--policy-mode code --no-am`` 运行任务。确认 RPent 跳过动作模型启动，原生控制和观测仍可用。参考实现见 ``robots/libero/robot_spec.py``\ 、``robots/libero/toolkit.py`` 和 ``robots/robodojo/robot_spec.py``\ 。
+参照 :doc:`../guides/code_as_policy`\ ，用 ``--policy-mode code --no-am`` 运行任务。确认 RPent 跳过动作模型启动，原生控制和观测仍可用。参考实现见 ``robots/libero/robot_spec.py``\ 、``robots/libero/toolkit.py`` 和 ``robots/robodojo/robot_spec.py``\ 。
 
 .. _add-robot-testing:
 

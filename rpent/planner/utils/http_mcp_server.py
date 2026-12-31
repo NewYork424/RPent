@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import socket
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -51,6 +50,7 @@ from rpent.session.env_capture import ToolCallCapture
 from rpent.tools import ToolResult
 from rpent.tools.base import finish_payload
 from rpent.tools.toolkit import Toolkit
+from rpent.utils.daemon import pick_free_port
 from rpent.utils.logging import get_logger
 from rpent.utils.templates import substitute
 
@@ -60,21 +60,19 @@ SERVER_NAME = "rpent"
 
 
 def mcp_result(result: ToolResult) -> dict[str, Any]:
-    """Convert native results to MCP text and PNG blocks at the adapter boundary."""
-    return {
-        "content": [
-            {"type": "text", "text": result.to_text()},
-            *[
-                {
-                    "type": "image",
-                    "data": base64.b64encode(data).decode("ascii"),
-                    "mimeType": "image/png",
-                }
-                for data in result.images
-            ],
-        ],
-        "isError": result.is_error,
-    }
+    """Convert native results to ordered MCP text and image blocks."""
+    content = [{"type": "text", "text": result.to_text()}]
+    for data, meta in result.iter_images():
+        if meta.has_label:
+            content.append({"type": "text", "text": meta.label})
+        content.append(
+            {
+                "type": "image",
+                "data": base64.b64encode(data).decode("ascii"),
+                "mimeType": meta.media_type,
+            }
+        )
+    return {"content": content, "isError": result.is_error}
 
 
 def _strip_mcp_prefix(name: str) -> str:
@@ -96,10 +94,6 @@ def build_mcp_server(
     """
     mcp_app: Server = Server(SERVER_NAME, version="0.1.0")
     finished = False
-    try:
-        state = toolkit.state
-    except RuntimeError:
-        state = None
 
     @mcp_app.list_tools()
     async def _list_tools() -> list[types.Tool]:
@@ -110,6 +104,7 @@ def build_mcp_server(
                     name=declaration.name,
                     description=str(declaration.description),
                     inputSchema=substitute(declaration.input_schema),
+                    annotations=types.ToolAnnotations(**declaration.mcp_annotations()),
                 )
             )
         return tools
@@ -119,6 +114,7 @@ def build_mcp_server(
         nonlocal finished
         lookup = _strip_mcp_prefix(name)
         arguments = arguments or {}
+        state = toolkit.optional_state
         if finished:
             tr = ToolResult(data={"error": "The agent session has already finished."})
             result = types.CallToolResult(**mcp_result(tr))
@@ -154,7 +150,7 @@ def build_mcp_server(
                     tr = await execute_tool(toolkit, lookup, arguments)
                     result = types.CallToolResult(**mcp_result(tr))
                 except BaseException as exc:
-                    if not capture.finished:
+                    if not capture.finished and not capture.deferred:
                         capture.finish(
                             "cancelled"
                             if isinstance(
@@ -172,7 +168,7 @@ def build_mcp_server(
                         },
                     )
                     raise
-                if not capture.finished:
+                if not capture.finished and not capture.deferred:
                     capture.finish("failed", str(tr.data.get("error", "")))
                 state.update_tool_call(
                     tool_id,
@@ -236,12 +232,6 @@ def _build_asgi_app(
     return asgi_app
 
 
-def _pick_free_port(host: str) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
-        return int(s.getsockname()[1])
-
-
 def _wait_for_ready(url: str, *, timeout_s: float) -> None:
     """POST an MCP ``initialize`` request, retrying connection failures."""
     body = {
@@ -288,7 +278,7 @@ class HttpMcpServer:
         self._toolkit = toolkit
         self._on_tool_result = on_tool_result
         self._host = host
-        self._port = port or _pick_free_port(host)
+        self._port = port or pick_free_port(host)
         self._path = path if path.startswith("/") else f"/{path}"
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
@@ -323,7 +313,7 @@ class HttpMcpServer:
         logger.info("HttpMcpServer ready at %s", self.url)
         return self.url
 
-    def stop(self, *, timeout_s: float = 5.0) -> None:
+    def stop(self, *, timeout_s: float = 5.0) -> bool:
         if self._server is not None:
             self._server.should_exit = True
         if self._thread is not None:
@@ -334,5 +324,7 @@ class HttpMcpServer:
                     "leaving references intact",
                     timeout_s,
                 )
+                return False
         self._server = None
         self._thread = None
+        return True

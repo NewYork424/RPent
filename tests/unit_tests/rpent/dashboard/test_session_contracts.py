@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -232,9 +231,7 @@ def test_dashboard_exploration_finalizes_memory_and_reports_merge_failures(
             self.state = EnvState(tmp_path / f"state-{len(stores)}")
             stores.append(self.state)
             self.tools = (
-                replace(
-                    CommonTools.finish, description=f"Finish session {len(stores)}"
-                ),
+                CommonTools.finish.wrap(description=f"Finish session {len(stores)}"),
             )
 
         def list_tools(self):
@@ -291,6 +288,10 @@ def test_dashboard_exploration_finalizes_memory_and_reports_merge_failures(
             self.warnings.append(warning)
 
     class FakePlanner:
+        def effective_system_prompt(self, base_prompt: str, toolkit: Any = None) -> str:
+            del toolkit
+            return base_prompt
+
         def solve(self, **kwargs: Any) -> PlannerResult:
             task = kwargs["toolkit"].state.get_task()
             if record_trajectory:
@@ -512,7 +513,12 @@ def test_dashboard_task_executes_python_and_records_finish(tmp_path, monkeypatch
 
     monkeypatch.setattr(dashboard_cli, "get_toolkit", lambda *a, **kw: robot)
     monkeypatch.setattr(
-        dashboard_cli, "build_planner", lambda *a, **kw: SimpleNamespace(solve=solve)
+        dashboard_cli,
+        "build_planner",
+        lambda *a, **kw: SimpleNamespace(
+            solve=solve,
+            effective_system_prompt=lambda base_prompt, toolkit=None: base_prompt,
+        ),
     )
 
     assert (

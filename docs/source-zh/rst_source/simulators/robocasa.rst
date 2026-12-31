@@ -81,13 +81,13 @@ Target50 包含以下任务类别，完整任务、seed 和运行限制见本页
 安装与资源准备
 ---------------------
 
-需要 Linux、NVIDIA GPU、可用的 CUDA/EGL，以及 ``git`` 和 `uv <https://docs.astral.sh/uv/getting-started/installation/>`_。RoboCasa 使用 Python 3.10，``rpent-install`` 会按组件声明的版本范围选用：
+需要 Linux、NVIDIA GPU、可用的 CUDA/EGL，以及 ``git`` 和 `uv <https://docs.astral.sh/uv/getting-started/installation/>`_。RoboCasa 使用 Python 3.10，``rpent install`` 会按组件声明的版本范围选用：
 
 .. code-block:: bash
 
-   git clone https://github.com/RLinf/RPent.git
-   cd RPent
-   ./rpent-install.sh install robot-robocasa --venv .venv-robocasa
+   git clone https://github.com/RLinf/RPent rpent && cd rpent
+   uv tool install ./cli
+   rpent install --robot robocasa --venv .venv-robocasa
    source .venv-robocasa/bin/activate
 
 该命令会安装配套的 CUDA 版 PyTorch 与 torchvision（RLDX 要求 Torch >= 2.7、torchvision >= 0.22）。若驱动需要其他构建，可在安装时传入 ``--torch-backend``\ （见 :doc:`../get_started/installation`），或按 `PyTorch 安装说明 <https://pytorch.org/get-started/locally/>`_ 用 ``uv pip install`` 重新安装匹配的版本；国内可使用 `上海交大 PyTorch 镜像 <https://mirror.sjtu.edu.cn/docs/pytorch-wheels>`_。
@@ -152,7 +152,7 @@ RLDX-1 需要微调权重和基础模型的支持文件，两项都要下载。�
 运行一个任务
 ------------------
 
-先按 :doc:`../guides/configure_planner` 配置模型服务，并用 ``rpent-check-llm`` 检查连接。以下命令运行种子为 1 的 ``OpenDrawer`` 任务：
+先按 :doc:`../guides/configure_planner` 配置模型服务，并用 ``rpent check-llm`` 检查连接。以下命令运行种子为 1 的 ``OpenDrawer`` 任务：
 
 .. code-block:: bash
 
@@ -408,7 +408,7 @@ Target50 包含 50 个厨房任务，共运行 340 次。以下使用 Codex、GP
 环境自检
 ------------
 
-通过端到端 GPU 检查同时验证仿真环境与 VLA 推理。该检查需要 ``infra-dev`` 提供的测试工具与可用的 GPU/EGL；先运行 ``./rpent-install.sh install robot-robocasa infra-dev --venv .venv-robocasa-dev`` 创建环境并激活（``source .venv-robocasa-dev/bin/activate``），再执行下方命令。跳过的测试不算通过，自检也不产生榜单成绩。
+通过端到端 GPU 检查同时验证仿真环境与 VLA 推理。该检查需要 ``infra-dev`` 提供的测试工具与可用的 GPU/EGL；先运行 ``rpent install --robot robocasa --infra dev --venv .venv-robocasa-dev`` 创建环境并激活（``source .venv-robocasa-dev/bin/activate``），再执行下方命令。跳过的测试不算通过，自检也不产生榜单成绩。
 
 端到端 GPU 检查
 ~~~~~~~~~~~~~~~
@@ -463,9 +463,9 @@ Target50 包含 50 个厨房任务，共运行 340 次。以下使用 Codex、GP
 启动与推理
 ~~~~~~~~~~~~
 
-- **旧环境缺少 RLDX 接口：** 执行 ``./rpent-install.sh install robot-robocasa --venv .venv-robocasa --force`` 重建环境以重新安装当前分支的 ``rlinf-rldx``。旧 PyPI wheel 即使版本号相同，也可能缺少所需接口。
-- **缺少导航相机：** 若报错包含 ``mobilebase0_navview``，执行 ``./rpent-install.sh install robot-robocasa --venv .venv-robocasa --force`` 重建环境以更新 Robosuite，不要手改 XML。
-- **目录权限错误：** 使用 ``robot-robocasa`` 安装的源码依赖，XML 转换应写入临时目录。将 ``NUMBA_CACHE_DIR`` 指向可写目录，无需修改包权限。
+- **旧环境缺少 RLDX 接口：** 执行 ``rpent install --robot robocasa --venv .venv-robocasa --force`` 重建环境以重新安装当前分支的 ``rlinf-rldx``。旧 PyPI wheel 即使版本号相同，也可能缺少所需接口。
+- **缺少导航相机：** 若报错包含 ``mobilebase0_navview``，执行 ``rpent install --robot robocasa --venv .venv-robocasa --force`` 重建环境以更新 Robosuite，不要手改 XML。
+- **目录权限错误：** 使用 ``--robot robocasa`` 安装的源码依赖，XML 转换应写入临时目录。将 ``NUMBA_CACHE_DIR`` 指向可写目录，无需修改包权限。
 - **CUDA/EGL 不可用：** 按本机配置选择 Torch/torchvision，再运行 :ref:`环境自检 <environment-smoke-tests>` 验证 GPU 运算和渲染；仅查看驱动版本不足以确认可用。
 - **离线找不到模型文件：** 核对 :ref:`支持文件和缓存路径 <robocasa-vla-configuration>`。``NO_ALBUMENTATIONS_UPDATE=1`` 只关闭更新检查，无需因此修改图像处理或 geometry fallback 参数。
 - **RPC 连接受代理影响：** ``127.0.0.1`` 和 ``localhost`` 自动直连。其他服务若也需直连，将其准确主机名加入 ``NO_PROXY`` 和 ``no_proxy``，保留远程规划器的代理设置。
@@ -484,6 +484,6 @@ Target50 包含 50 个厨房任务，共运行 340 次。以下使用 Codex、GP
 
    - **环境工具：** toolkit 提供动作、状态读取和 ``finish``。抓取检测与动作组装在环境服务中执行；动作组件通过环境客户端渲染和执行动作，通过模型客户端调用 RLDX-1。
    - **模型输入：** 三路相机的视频张量为 ``(1, T, H, W, 3)``，``T`` 是历史帧数；另有 ``state.*`` 和 ``annotation.*`` 字段。
-   - **会话隔离：** ``RpcClient`` 在 ``wait_for_ready`` 时注册私有的 ``rpc_`` + UUID 十六进制 ID。服务器将其传给 ``predict`` / ``reset_session``，隔离各客户端的 RLDX 记忆和 RTC 状态。ID 不放入观测，``rldx_skill`` / ``vla_client`` 无需处理。
-   - **会话清理：** 服务器定期清理空闲会话，默认超时 3600 秒；客户端退出时通过 ``atexit`` 发送 ``session.close``。
-   - **探索提示词：** ``robots/robocasa/prompts/explore.py`` 规定移动底盘、``task_progress``、RLDX 连续执行及失败记录规则。``reset`` 使用环境原有复位流程，只导出最后一次复位后成功尝试的动作序列。
+   - **会话隔离：** 每个客户端连接时都会注册私有会话 ID，由模型服务按会话隔离 RLDX 记忆和 RTC 状态，会话 ID 不放入观测数据。
+   - **会话清理：** 服务器定期清理空闲会话，默认超时 3600 秒；客户端退出时自动关闭对应会话。
+   - **探索：** 提示词涵盖移动底盘使用、``task_progress`` 进度跟踪、RLDX 连续执行及失败记录规则。``reset`` 使用环境原有复位流程，只导出最后一次复位后成功尝试的动作序列。
